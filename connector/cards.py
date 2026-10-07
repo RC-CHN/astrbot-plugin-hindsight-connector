@@ -212,7 +212,26 @@ def render_card(card: Card, path: Path, get_font):
         if tag:
             tag = wrap_text(tag, small_font, 160, 1)[0]
             x = width - margin - 24 - int(small_font.getlength(tag))
-            tag_color = theme["warning"] if "失败" in tag else theme["accent"]
+            tag_color = theme["accent"]
+            if any(
+                word in tag
+                for word in (
+                    "失败",
+                    "超时",
+                    "异常",
+                    "拒绝",
+                    "不足",
+                    "不存在",
+                    "受限",
+                    "无效",
+                    "无法",
+                    "重定向",
+                    "繁忙",
+                )
+            ):
+                tag_color = theme["warning"]
+            elif any(word in tag for word in ("暂停", "未配置")):
+                tag_color = theme["muted"]
             draw.text((x, y + 21), tag, font=small_font, fill=tag_color)
         text_y = y + 64
         for line in meta:

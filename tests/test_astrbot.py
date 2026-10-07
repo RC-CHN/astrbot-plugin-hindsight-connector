@@ -64,7 +64,19 @@ async def plugin(adapter, tmp_path, monkeypatch):
     instance.client = SimpleNamespace(
         recall=AsyncMock(return_value=[{"text": "Prefers Python"}]),
         close=AsyncMock(),
-        stats=AsyncMock(return_value={}),
+        diagnose=AsyncMock(
+            return_value={
+                "state": "empty",
+                "label": "API 可达",
+                "detail": "当前记忆库尚未创建。",
+                "hint": "首次提交时创建。",
+                "http_status": 404,
+                "stats": {},
+                "endpoint": "https://memory.example/",
+                "checked_at": 0,
+                "elapsed_ms": 12,
+            }
+        ),
         list_memories=AsyncMock(return_value={"items": [], "total": 0}),
     )
     yield instance
@@ -201,6 +213,71 @@ async def test_admin_controls_current_scope_and_persists_whitelist(plugin):
     outsider = Event("outsider", admin=False)
     await anext(plugin.memory_command(outsider, "enable"))
     assert not plugin.enabled("outsider")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "",
+        "status",
+        "check",
+        "recent",
+        "find private",
+        "pending",
+        "recall",
+        "id",
+        "enable",
+        "on",
+        "disable",
+        "off",
+        "flush",
+        "retry",
+        "help",
+        "?",
+    ],
+)
+async def test_every_command_denies_non_admin_before_reading_or_mutating(
+    adapter, plugin, command
+):
+    event = Event(admin=False)
+    for method in (
+        "status",
+        "pending",
+        "bank_id",
+        "force_flush",
+        "retry_failed",
+        "resume_scope",
+    ):
+        setattr(
+            plugin.store,
+            method,
+            AsyncMock(side_effect=AssertionError("Unauthorized storage access")),
+        )
+    before = plugin.config.copy()
+    result = [value async for value in plugin.memory_command(event, command)]
+    assert result == ["此命令仅限 AstrBot 管理员。"]
+    assert plugin.config == before and not getattr(plugin.config, "saved", False)
+    assert event.call_llm is False and event.get_extra(adapter.SKIP_KEY)
+    assert not plugin.client.diagnose.called and not plugin.client.list_memories.called
+    assert not plugin.client.recall.called
+
+
+def test_registered_command_filter_requires_astrbot_admin(adapter):
+    from astrbot.core.star.filter.permission import PermissionType, PermissionTypeFilter
+    from astrbot.core.star.star_handler import star_handlers_registry
+
+    handler = adapter.HindsightConnector.memory_command
+    metadata = star_handlers_registry.get_handler_by_full_name(
+        f"{handler.__module__}_{handler.__name__}"
+    )
+    permission = next(
+        item
+        for item in metadata.event_filters
+        if isinstance(item, PermissionTypeFilter)
+    )
+    assert permission.permission_type == PermissionType.ADMIN
+    assert permission.filter(Event(admin=True), {})
+    assert not permission.filter(Event(admin=False), {})
 
 
 def test_standard_metadata_and_plugin_registration(adapter):
@@ -353,21 +430,64 @@ async def test_view_commands_skip_llm_and_ingestion(adapter, plugin):
 
 
 async def test_status_caches_remote_reads_and_disable_stops_them(plugin):
-    plugin.client.stats.return_value = {
+    plugin.client.diagnose.return_value["state"] = "ok"
+    plugin.client.diagnose.return_value["label"] = "连接正常"
+    plugin.client.diagnose.return_value["http_status"] = 200
+    plugin.client.diagnose.return_value["stats"] = {
         "nodes_by_fact_type": {"world": 7, "experience": 3},
         "total_observations": 4,
         "pending_consolidation": 2,
         "last_memory_write_at": "2026-10-08T10:00:00Z",
     }
     first = await anext(plugin.memory_command(Event(), "status --text"))
-    await anext(plugin.memory_command(Event(), "--text"))
+    cached = await anext(plugin.memory_command(Event(), "--text"))
+    assert "本次检查" in first and "缓存结果" in cached
+    assert "HTTP 200" in first and "12 ms" in first
     assert "已提取事实：10" in first and "待整合 2 条" in first
-    assert plugin.client.stats.await_count == 1
+    assert plugin.client.diagnose.await_count == 1
     await anext(plugin.memory_command(Event(), "disable"))
     second = await anext(plugin.memory_command(Event(), "status --text"))
-    assert "已停用" in second and plugin.client.stats.await_count == 1
+    assert "已停用" in second and plugin.client.diagnose.await_count == 1
+    assert "不是当前检测结果" in second
+    paused = await anext(plugin.memory_command(Event(), "check --text"))
+    assert "检测已暂停" in paused and plugin.client.diagnose.await_count == 1
     await anext(plugin.memory_command(Event(), "recent --text"))
     assert not plugin.client.list_memories.called
+
+
+async def test_check_bypasses_cached_failure_and_refreshes_status(adapter, plugin):
+    failed = dict(
+        plugin.client.diagnose.return_value,
+        state="error",
+        label="鉴权失败",
+        http_status=401,
+    )
+    plugin.client.diagnose.side_effect = [failed, plugin.client.diagnose.return_value]
+    assert "鉴权失败" in await anext(plugin.memory_command(Event(), "status --text"))
+    assert "HTTP 401" in await anext(plugin.memory_command(Event(), "status --text"))
+    event = Event()
+    checked = await anext(plugin.memory_command(event, "check --text"))
+    assert "连接诊断" in checked and "API 可达" in checked and "本次检查" in checked
+    assert "缓存结果" in await anext(plugin.memory_command(Event(), "status --text"))
+    assert plugin.client.diagnose.await_count == 2
+    plugin.client.diagnose.assert_awaited_with(plugin.store.bank_id("allowed"))
+    assert event.call_llm is False and event.get_extra(adapter.SKIP_KEY)
+    assert not plugin.client.recall.called and not plugin.client.list_memories.called
+    plugin.stats_cache["allowed"]["at"] -= 31
+    plugin.client.diagnose.side_effect = None
+    await anext(plugin.memory_command(Event(), "status --text"))
+    assert plugin.client.diagnose.await_count == 3
+
+
+async def test_status_reports_missing_and_invalid_configuration(plugin):
+    plugin.client = None
+    missing = await anext(plugin.memory_command(Event(), "check --text"))
+    assert "未配置" in missing and "API 地址、API 密钥" in missing
+    assert "连接正常" not in missing
+    plugin.config.update(base_url="https://memory.example", api_key="SENSITIVE")
+    plugin.connection_issue = "API 地址或密钥格式无效，请检查配置并重载插件。"
+    invalid = await anext(plugin.memory_command(Event(), "check --text"))
+    assert "配置无效" in invalid and "SENSITIVE" not in invalid
 
 
 async def test_recent_pagination_and_spaced_text_search_stay_in_scope(plugin):
@@ -406,7 +526,7 @@ async def test_recall_view_uses_snapshot_and_no_new_network(adapter, plugin):
     assert "Prefers Python" in result and "Which language?" in result
     assert "Must not appear" not in result
     assert plugin.client.recall.await_count == 1
-    assert not plugin.client.stats.called and not plugin.client.list_memories.called
+    assert not plugin.client.diagnose.called and not plugin.client.list_memories.called
 
 
 async def test_local_card_image_is_registered_for_event_cleanup(plugin):
@@ -422,7 +542,7 @@ async def test_local_card_image_is_registered_for_event_cleanup(plugin):
     with Image.open(path) as card:
         assert card.width == 960 and 500 < card.height < 3000
     assert (await asyncio.to_thread(path.stat)).st_mode & 0o777 == 0o600
-    assert not plugin.client.stats.called and not plugin.client.list_memories.called
+    assert not plugin.client.diagnose.called and not plugin.client.list_memories.called
 
 
 async def test_card_render_failure_and_text_switch_are_readable(
@@ -483,4 +603,4 @@ async def test_id_is_copyable_local_and_stays_in_current_scope(plugin):
     result = await anext(plugin.memory_command(Event("other-scope"), "id"))
     assert "other-scope" in result and plugin.store.bank_id("other-scope") in result
     assert plugin.store.bank_id("allowed") not in result
-    assert not plugin.client.stats.called and not plugin.client.list_memories.called
+    assert not plugin.client.diagnose.called and not plugin.client.list_memories.called

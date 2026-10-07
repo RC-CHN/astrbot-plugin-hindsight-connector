@@ -72,6 +72,7 @@ class HindsightConnector(Star):
         self.stats_cache = OrderedDict()
         self.control_lock = asyncio.Lock()
         self.render_gate = asyncio.Semaphore(2)
+        self.connection_issue = ""
 
     async def initialize(self):
         """Open durable state and start the bounded submission worker."""
@@ -100,6 +101,7 @@ class HindsightConnector(Star):
             try:
                 self.client = HindsightClient(url, key)
             except ValueError:
+                self.connection_issue = "API 地址或密钥格式无效，请检查配置并重载插件。"
                 self.logger.error(
                     "Invalid Hindsight endpoint; remote memory is unavailable"
                 )
@@ -392,11 +394,12 @@ class HindsightConnector(Star):
                 )
         return event.plain_result(card.text())
 
-    async def _status_card(self, umo: str) -> Card:
+    async def _status_card(self, umo: str, *, force_check: bool = False) -> Card:
         """Combine local progress with briefly cached, read-only remote counters.
 
         Args:
             umo: Current scope, never a caller-provided Bank ID.
+            force_check: Bypass the short cache when explicitly diagnosing.
 
         Returns:
             A card that distinguishes local queue state from remote extraction.
@@ -404,7 +407,11 @@ class HindsightConnector(Star):
         status = await self.store.status(umo)
         enabled = self.enabled(umo)
         rounds, chars = self.config["batch_rounds"], self.config["batch_chars"]
-        card = Card("记忆状态", subtitle=umo, badge="已启用" if enabled else "已停用")
+        card = Card(
+            "连接诊断" if force_check else "记忆状态",
+            subtitle=umo,
+            badge="已启用" if enabled else "已停用",
+        )
         card.metrics = [
             {
                 "label": "待合批轮数",
@@ -447,35 +454,72 @@ class HindsightConnector(Star):
         if status["last_error"]:
             queue += f"\n最近错误：{status['last_error']}。修正配置后可 /hmem retry。"
         card.sections.append({"title": "本地队列", "text": queue})
-        remote = (
-            "已停用，暂停服务端查询。已有记忆保留。"
-            if not enabled
-            else "服务未配置，请填写 API 地址与密钥并重载插件。"
-        )
-        if enabled and self.client:
-            cached = self.stats_cache.get(umo)
-            if not cached or time.monotonic() - cached["at"] >= 30:
-                try:
-                    async with asyncio.timeout(3):
-                        data = await self.client.stats(self.store.bank_id(umo))
-                    cached = {"at": time.monotonic(), "data": data, "error": ""}
-                except (HindsightError, TimeoutError) as exc:
-                    cached = {
-                        "at": time.monotonic(),
-                        "data": {},
-                        "error": "查询超时"
-                        if isinstance(exc, TimeoutError)
-                        else str(exc),
-                    }
+        cached = self.stats_cache.get(umo)
+        connection = {"title": "连接状态", "tag": "未配置", "text": ""}
+        remote = "已有记忆与本地队列保留。"
+        if not enabled:
+            connection.update(
+                tag="检测已暂停",
+                text="当前会话已停用，不发起连接检查。用 /hmem enable 开启。",
+            )
+            if cached:
+                previous = cached["probe"]
+                connection["meta"] = (
+                    f"上次检查：{display_time(previous['checked_at'])} · {previous['label']}（不是当前检测结果）"
+                )
+        elif not self.client:
+            missing = []
+            if not str(self.config.get("base_url", "")).strip():
+                missing.append("API 地址")
+            if not str(self.config.get("api_key", "")).strip():
+                missing.append("API 密钥")
+            connection["tag"] = "配置无效" if self.connection_issue else "未配置"
+            connection["text"] = self.connection_issue or (
+                "未填写"
+                + "、".join(missing)
+                + "。填写后重载插件，再用 /hmem check 检查。"
+                if missing
+                else "连接配置尚未加载，请重载插件。"
+            )
+        else:
+            cache_hit = (
+                not force_check
+                and cached is not None
+                and time.monotonic() - cached["at"] < 30
+            )
+            if not cache_hit:
+                probe = await self.client.diagnose(self.store.bank_id(umo))
+                cached = {"at": time.monotonic(), "probe": probe}
                 self.stats_cache[umo] = cached
                 self.stats_cache.move_to_end(umo)
                 if len(self.stats_cache) > 128:
                     self.stats_cache.popitem(last=False)
-            data = cached["data"]
-            if cached["error"]:
-                remote = f"暂时无法读取统计：{cached['error']}。本地队列仍然保留。"
-            elif not data:
-                remote = "尚未建立记忆库；首次提交提取时自动创建。"
+            probe = cached["probe"]
+            http_status = (
+                f"HTTP {probe['http_status']}"
+                if probe["http_status"] is not None
+                else "无 HTTP 响应"
+            )
+            connection.update(
+                tag=probe["label"],
+                meta=f"{'缓存结果' if cache_hit else '本次检查'} · {display_time(probe['checked_at'])} · {probe['elapsed_ms']} ms · {http_status}",
+                text="\n".join(
+                    part
+                    for part in (
+                        probe["detail"],
+                        probe["hint"],
+                        f"API 主机：{probe['endpoint']}",
+                    )
+                    if part
+                ),
+            )
+            data = probe["stats"]
+            if probe["state"] == "empty":
+                remote = (
+                    "记忆库尚未创建，首次提交记忆时自动建立。连接检查不会创建 Bank。"
+                )
+            elif probe["state"] == "error":
+                remote = "本次未取得服务端统计，本地队列仍然保留。修复后用 /hmem check 立即复查。"
             else:
                 observations = data.get("total_observations", 0)
                 raw_facts = sum(
@@ -488,9 +532,14 @@ class HindsightConnector(Star):
                         {"label": "观察整合", "value": str(observations)},
                     ]
                 )
-                remote = f"待整合 {data.get('pending_consolidation', 0)} 条 · 整合失败 {data.get('failed_consolidation', 0)} 条\n最近写入：{display_time(data.get('last_memory_write_at'))}\n统计最多缓存 30 秒；提取完成不等于整合完成。"
+                remote = f"待整合 {data.get('pending_consolidation', 0)} 条 · 整合失败 {data.get('failed_consolidation', 0)} 条\n最近写入：{display_time(data.get('last_memory_write_at'))}\nAPI 连通不代表提取或模型链路全部可用。"
+        card.sections.insert(0, connection)
         card.sections.append({"title": "Hindsight", "text": remote})
-        card.footer = "查看：recent · find 关键词 · pending · recall\n/hmem help 查看全部指令；末尾加 --text 可复制文字。"
+        card.footer = (
+            "只读检查 API、鉴权与统计读取，不调用 LLM、embedding 或 rerank。\n/hmem check --text 获取可复制的诊断结果。"
+            if force_check
+            else "/hmem check 立即检查连接 · /hmem help 查看指令\n检查结果缓存 30 秒；末尾加 --text 可复制文字。"
+        )
         return card
 
     async def _inspection_card(self, umo: str, action: str, argument: str) -> Card:
@@ -675,7 +724,8 @@ class HindsightConnector(Star):
                             self.active.pop(state.id, None)
                 self.config["umo_whitelist"] = whitelist
                 await self.config.save_config_async()
-                self.stats_cache.pop(umo, None)
+                if action == "enable":
+                    self.stats_cache.pop(umo, None)
             self.wake.set()
             if action == "enable":
                 message = (
@@ -719,10 +769,10 @@ class HindsightConnector(Star):
             yield event.plain_result(message)
         else:
             try:
-                if action == "status":
+                if action in {"status", "check"}:
                     if argument:
-                        raise ValueError("用法：/hmem status [--text]")
-                    card = await self._status_card(umo)
+                        raise ValueError(f"用法：/hmem {action} [--text]")
+                    card = await self._status_card(umo, force_check=action == "check")
                 elif action in {"recent", "find", "pending", "recall"}:
                     if action == "recall" and argument:
                         raise ValueError(
@@ -737,7 +787,7 @@ class HindsightConnector(Star):
                         sections=[
                             {
                                 "title": "查看状态",
-                                "text": "/hmem 或 /hmem status\n轮数、字符数、空闲进度和提取 / 整合状态。\n/hmem id 复制当前 UMO 和记忆库 ID",
+                                "text": "/hmem 或 /hmem status\n轮数、字符数、空闲进度和提取 / 整合状态。\n/hmem check 立即检查连接与鉴权\n/hmem id 复制当前 UMO 和记忆库 ID",
                             },
                             {
                                 "title": "查看记忆",

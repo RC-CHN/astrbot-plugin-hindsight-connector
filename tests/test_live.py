@@ -14,6 +14,30 @@ from connector.worker import OutboxWorker
 pytestmark = pytest.mark.live
 
 
+async def test_live_read_only_diagnosis():
+    url, key = (
+        os.environ.get("HINDSIGHT_TEST_URL"),
+        os.environ.get("HINDSIGHT_TEST_KEY"),
+    )
+    if not url or not key:
+        pytest.skip(
+            "Set HINDSIGHT_TEST_URL and HINDSIGHT_TEST_KEY for live integration"
+        )
+    bank = "connector-probe-" + uuid.uuid4().hex
+    client = HindsightClient(url, key)
+    invalid = HindsightClient(url, "invalid-test-" + uuid.uuid4().hex)
+    try:
+        result = await client.diagnose(bank)
+        assert result["state"] == "empty" and result["http_status"] == 404
+        denied = await invalid.diagnose(bank)
+        assert denied["state"] == "error" and denied["http_status"] in {401, 403}
+        assert await client.stats(bank) == {}
+        assert not client.known_banks
+    finally:
+        await client.close()
+        await invalid.close()
+
+
 async def test_retain_idempotency_and_recall_against_live_service(store):
     url, key = (
         os.environ.get("HINDSIGHT_TEST_URL"),
@@ -74,6 +98,7 @@ async def test_retain_idempotency_and_recall_against_live_service(store):
         assert any("python" in item.get("text", "").lower() for item in found["items"])
         stats = await client.stats(bank)
         assert stats["bank_id"] == bank and stats["total_nodes"] > 0
+        assert (await client.diagnose(bank))["state"] == "ok"
         other = store.bank_id(scope + ":unrelated")
         assert await client.recall(other, "Mira's preferences") == []
         assert (await client.list_memories(other))["total"] == 0

@@ -1,6 +1,10 @@
 """Small HTTP client for Hindsight's existing API."""
 
-from urllib.parse import quote, urlsplit
+import asyncio
+import socket
+import ssl
+import time
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -16,11 +20,17 @@ RETAIN_MISSION = (
 class HindsightError(Exception):
     """Sanitized HTTP failure that never includes keys or conversation bodies."""
 
-    def __init__(self, status: int = 0):
+    def __init__(self, status: int = 0, *, kind: str | None = None):
         self.status = status
-        super().__init__(
-            f"Hindsight HTTP {status}" if status else "Hindsight transport error"
+        self.kind = kind or ("http" if status else "transport")
+        message = (
+            f"Hindsight HTTP {status}"
+            if status
+            else f"Hindsight transport error ({self.kind})"
         )
+        if self.kind == "invalid_response":
+            message = f"Hindsight invalid response (HTTP {status})"
+        super().__init__(message)
 
 
 class HindsightClient:
@@ -38,6 +48,10 @@ class HindsightClient:
             raise ValueError(
                 "Use an HTTP(S) Hindsight origin without credentials, query or fragment"
             )
+        try:
+            base_url = str(httpx.URL(base_url))
+        except httpx.InvalidURL:
+            raise ValueError("Invalid Hindsight endpoint") from None
         self.http = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {api_key}"},
@@ -48,7 +62,9 @@ class HindsightClient:
         )
         self.known_banks: set[str] = set()
 
-    async def request(self, method: str, path: str, body=None, *, params=None):
+    async def request(
+        self, method: str, path: str, body=None, *, params=None, with_status=False
+    ):
         """Send a request and return JSON without exposing response bodies in errors.
 
         Args:
@@ -56,26 +72,237 @@ class HindsightClient:
             path: Relative API path.
             body: Optional JSON request body.
             params: Optional query parameters, encoded by the HTTP client.
+            with_status: Return the HTTP status alongside successful JSON.
 
         Returns:
-            Parsed response JSON or an empty dictionary for empty responses.
+            Parsed JSON, optionally paired with the successful HTTP status.
 
         Raises:
             HindsightError: On transport, HTTP or invalid JSON failures.
         """
         try:
             response = await self.http.request(method, path, json=body, params=params)
-        except httpx.HTTPError:
-            raise HindsightError() from None
+        except httpx.HTTPError as exc:
+            kinds = {
+                httpx.ConnectTimeout: "connect_timeout",
+                httpx.ReadTimeout: "read_timeout",
+                httpx.WriteTimeout: "write_timeout",
+                httpx.PoolTimeout: "pool_timeout",
+                httpx.ConnectError: "connect",
+                httpx.ProtocolError: "protocol",
+            }
+            kind = next(
+                (value for cls, value in kinds.items() if isinstance(exc, cls)),
+                "transport",
+            )
+            cause = exc
+            for _ in range(8):
+                if isinstance(cause, ssl.SSLError):
+                    kind = "tls"
+                    break
+                if isinstance(cause, socket.gaierror):
+                    kind = "dns"
+                    break
+                if isinstance(cause, ConnectionRefusedError):
+                    kind = "refused"
+                    break
+                cause = cause.__cause__
+                if cause is None:
+                    break
+            raise HindsightError(kind=kind) from None
         if not 200 <= response.status_code < 300:
-            raise HindsightError(response.status_code)
+            kind = "http"
+            # Recognize only the exact bank-specific response. A proxy's generic
+            # 404 must never appear as a healthy, not-yet-created memory bank.
+            parts = path.split("/")
+            if (
+                response.status_code == 404
+                and len(parts) == 6
+                and parts[1:4] == ["v1", "default", "banks"]
+            ):
+                try:
+                    body = response.json()
+                    if (
+                        isinstance(body, dict)
+                        and body.get("detail")
+                        == f"Bank '{unquote(parts[4])}' not found"
+                    ):
+                        kind = "bank_missing"
+                except ValueError:
+                    pass
+            raise HindsightError(response.status_code, kind=kind)
         try:
             result = response.json() if response.content else {}
             if not isinstance(result, dict):
                 raise ValueError("Expected a JSON object")
-            return result
+            return (result, response.status_code) if with_status else result
         except ValueError:
-            raise HindsightError(response.status_code) from None
+            raise HindsightError(
+                response.status_code, kind="invalid_response"
+            ) from None
+
+    async def diagnose(self, bank_id: str):
+        """Check the authenticated stats endpoint without model calls or writes.
+
+        Args:
+            bank_id: Only the current UMO's derived bank identity.
+
+        Returns:
+            Sanitized connectivity, timing, HTTP status, guidance and bank stats.
+        """
+        started = time.monotonic()
+        result = {
+            "state": "ok",
+            "label": "连接正常",
+            "detail": "API 和鉴权正常，当前记忆库可访问。",
+            "hint": "",
+            "http_status": 200,
+            "stats": {},
+            "endpoint": str(
+                self.http.base_url.copy_with(path="/", query=None, fragment=None)
+            ),
+        }
+        try:
+            async with asyncio.timeout(3):
+                data, code = await self.request(
+                    "GET",
+                    f"/v1/default/banks/{quote(bank_id, safe='')}/stats",
+                    with_status=True,
+                )
+            result["http_status"] = code
+            if (
+                data.get("bank_id") != bank_id
+                or not isinstance(data.get("total_nodes"), int)
+                or not isinstance(data.get("nodes_by_fact_type"), dict)
+            ):
+                raise HindsightError(code, kind="invalid_response")
+            result["stats"] = data
+        except (HindsightError, TimeoutError) as exc:
+            result["state"] = "error"
+            result["http_status"] = (
+                (exc.status or None) if isinstance(exc, HindsightError) else None
+            )
+            kind = exc.kind if isinstance(exc, HindsightError) else "timeout"
+            messages = {
+                "bank_missing": (
+                    "API 可达",
+                    "当前记忆库尚未创建。",
+                    "首次提交记忆时自动创建，无需为了检测写入测试数据。",
+                ),
+                "dns": (
+                    "域名解析失败",
+                    "无法解析 API 地址中的主机名。",
+                    "检查地址拼写和 AstrBot 容器的 DNS 配置。",
+                ),
+                "tls": (
+                    "TLS 校验失败",
+                    "HTTPS 连接或证书校验失败。",
+                    "检查协议、证书域名、有效期和容器信任的 CA。",
+                ),
+                "refused": (
+                    "连接被拒绝",
+                    "目标端口拒绝连接。",
+                    "检查 API 地址、端口、Service 暴露及服务是否启动。",
+                ),
+                "connect": (
+                    "无法建立连接",
+                    "无法连接 API 服务。",
+                    "检查地址、端口、容器路由和防火墙；不一定是 DNS 或证书问题。",
+                ),
+                "connect_timeout": (
+                    "连接超时",
+                    "连接 API 服务超时。",
+                    "检查网络路由、防火墙和服务监听地址。",
+                ),
+                "read_timeout": (
+                    "响应超时",
+                    "连接后未及时收到响应。",
+                    "检查 Hindsight API 负载及服务日志。",
+                ),
+                "write_timeout": (
+                    "发送超时",
+                    "发送请求超时。",
+                    "检查网络和 API 服务状态。",
+                ),
+                "pool_timeout": (
+                    "本地连接繁忙",
+                    "等待可用 HTTP 连接超时。",
+                    "稍后重试，并检查并发请求是否持续积压。",
+                ),
+                "timeout": (
+                    "检测超时",
+                    "检查未在 3 秒内完成。",
+                    "可能发生在连接或响应阶段；检查网络与服务负载。",
+                ),
+                "protocol": (
+                    "协议异常",
+                    "请求或响应不符合 HTTP 协议。",
+                    "检查 HTTP/HTTPS、反向代理和密钥格式。",
+                ),
+                "invalid_response": (
+                    "响应内容异常",
+                    "收到的内容不是预期的 Hindsight 统计响应。",
+                    "检查是否填成控制台地址、登录页或错误的代理入口。",
+                ),
+                "transport": (
+                    "网络请求失败",
+                    "连接在请求过程中发生异常。",
+                    "检查容器网络、API 服务和反向代理。",
+                ),
+            }
+            code = result["http_status"]
+            if kind in messages:
+                label, detail, hint = messages[kind]
+                if kind == "bank_missing":
+                    result["state"] = "empty"
+            elif code == 401:
+                label, detail, hint = (
+                    "鉴权失败",
+                    "API 拒绝了当前密钥。",
+                    "检查 Hindsight API Key；这里不使用 NewAPI 的模型密钥。",
+                )
+            elif code == 403:
+                label, detail, hint = (
+                    "权限不足",
+                    "当前请求被禁止访问。",
+                    "检查 API Key 权限、Bank 访问策略及代理访问限制。",
+                )
+            elif code == 404:
+                label, detail, hint = (
+                    "接口不存在",
+                    "收到通用 404，无法确认是 Hindsight 记忆库不存在。",
+                    "检查 API 端口和根地址，通常不要在地址后追加 /v1。",
+                )
+            elif code == 429:
+                label, detail, hint = (
+                    "请求受限",
+                    "API 返回限流状态。",
+                    "稍后重试，并检查服务或代理的限流设置。",
+                )
+            elif code and code >= 500:
+                label, detail, hint = (
+                    "服务端异常",
+                    "API 或反向代理返回服务器错误。",
+                    "检查 Hindsight API、网关和数据库的运行状态及日志。",
+                )
+            elif code and 300 <= code < 400:
+                label, detail, hint = (
+                    "地址发生重定向",
+                    "服务要求跳转，插件未转发密钥。",
+                    "填写最终 API 根地址，检查 HTTP/HTTPS 和登录代理。",
+                )
+            else:
+                label, detail, hint = (
+                    "接口请求失败",
+                    "API 拒绝了统计查询。",
+                    "检查 Hindsight API 版本、服务配置和访问规则。",
+                )
+            result.update(label=label, detail=detail, hint=hint)
+        result.update(
+            elapsed_ms=round((time.monotonic() - started) * 1000),
+            checked_at=time.time(),
+        )
+        return result
 
     async def ensure_bank(self, bank_id: str, label: str):
         """Create a missing bank once, preserving existing bank settings.
