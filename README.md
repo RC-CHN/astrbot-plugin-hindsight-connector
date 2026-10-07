@@ -10,7 +10,7 @@
 
 1. 填写 Hindsight **API 服务根地址**和 **Hindsight API Bearer Key**，然后重载插件。这里不是控制台地址，也不是 NewAPI 的模型密钥。
 2. 在目标私聊或群聊中，由 AstrBot 管理员执行 `/hmem enable`。也可以把 `/sid` 显示的完整 UMO 填入白名单。
-3. 用 `/hmem status` 查看当前会话的 Bank、增量缓冲和提取状态。
+3. 用 `/hmem status` 查看增量缓冲和提取状态，`/hmem id` 复制当前会话的 Bank ID。
 
 白名单默认为空，不会对任何会话调用 Hindsight。匹配完整 UMO，不支持通配符；如果 AstrBot 的 `unique_session` 将群聊按成员拆分，记忆也遵循这个拆分。`/reset`、`/new` 或更换人格不改变相同 UMO 的 Bank。
 
@@ -53,15 +53,46 @@
 
 | 命令 | 行为 |
 | --- | --- |
-| `/hmem status` | 查看启用情况、Bank、待合批字符数和任务状态 |
-| `/hmem enable` | 将当前 UMO 写入白名单并保存配置 |
-| `/hmem disable` | 停止该 UMO 的采集、召回和后续提交，保留已有数据 |
+| `/hmem` / `/hmem status` | 状态卡片：轮数、字符数、空闲进度、队列、最近错误和服务端统计 |
+| `/hmem recent [页码]` | 最近写入的有效记忆，每页最多 5 条，区分事实、经历、观察整合 |
+| `/hmem find 关键词` | 服务端文本搜索，支持空格，显示前 5 条匹配记忆 |
+| `/hmem pending [页码]` | 待合批、排队、提取中或失败材料的本地预览，每页 5 轮 |
+| `/hmem recall` | 最近一次召回的查询、耗时、注入字符数与实际内容预览；不重新召回 |
+| `/hmem id` | 文字返回当前 UMO 和 Bank ID，方便复制到 Hindsight 查询 |
+| `/hmem enable` / `/hmem on` | 开启或恢复当前 UMO，写入白名单并保存配置 |
+| `/hmem disable` / `/hmem off` | 暂停当前 UMO，保留记忆和待处理材料 |
 | `/hmem flush` | 安排现有增量提交；有进行中的对话时等最终回复 |
 | `/hmem retry` | 重新尝试当前 UMO 的失败或阻塞任务 |
+| `/hmem help` | 查看图片版快捷操作说明 |
+
+查看指令默认发送**本地渲染的卡片图片**：宽 960 像素，中文自动换行，列表每条预览最多 200 字，状态、时间和正文分层排版。时间按 AstrBot 主机时区显示。图片不经过外部文转图服务，也不调用生成模型。字体复用 AstrBot 的字体加载器；在缺少中文字体的容器中，可安装 Noto Sans CJK，或使用 AstrBot 的 `data/font.ttf`。
+
+末尾加 `--text` 临时获取可复制的文字，例如 `/hmem recent 2 --text`、`/hmem status --text`。配置项 `render_images` 可以统一关闭图片，渲染失败时也会自动回退文字。开关和提交确认保持简短文字。卡片临时文件由 AstrBot 在事件结束时清理；配色与排版参数在 `templates/card.json`。
+
+![状态卡片示例，使用演示数据](docs/assets/status-example.png)
+
+所有指令直接处理，禁止该命令事件进入 LLM 请求和记忆采集。`find` 调用普通文本列表接口；`recall` 读取本次插件运行的快照，不产生新的召回请求。最多保留最近 128 个会话各一份快照，重载清空。`status` 的远程统计最多缓存 30 秒；停用期间只显示本地信息，`recent` 和 `find` 不发起远程查询。`pending` 显示的是本地尚未确认完成的材料，可能包含已经被服务端接收的批次。
+
+## 关闭与重新开启
+
+`/hmem disable` 是暂停当前会话的记忆功能：
+
+- 停止新采集、自动召回、后续提交和状态轮询；普通聊天照常进行。
+- 保留服务端已有记忆、本地未合批材料、队列、去重记录和 Bank 映射。
+- 正在进行这一轮的未完成采集作废，即使快速重新开启，也不会补记这轮。
+- 已发出的请求、已注入给模型的内容，以及 Hindsight 已接收的后台任务无法撤回；服务端可能继续提取和整合。
+
+`/hmem enable` 恢复相同的记忆库：
+
+- 后续新对话恢复采集和召回，不导入关闭期间的历史对话；新请求本身显式带入的上下文仍遵循正常采集规则。
+- 已排队的批次按原操作 ID 继续提交；已经提交的任务恢复状态查询。
+- 未合批材料保留，重新从开启时计算空闲时间；已满足轮数或字符阈值的材料会安排合批。
+- 失败或阻塞任务仍需 `/hmem retry`；重新开启不会自动反复触发失败提取。
+- 已经开启时重复 `enable` 不重置空闲计时，也不重复提交。
+
+开关只作用于命令所在的完整 UMO。关闭后配置会保存，重启插件仍保持关闭。`enable/disable` 会改变该会话后续请求是否提供记忆工具，因此切换边界可能影响模型的工具定义缓存；正常开启期间的工具定义保持稳定。
 
 LLM 工具为 `remember_current_context()`，JSON 参数为 `{}`，不接收摘要、内容、UMO 或 Bank。用户要求“记住”时，模型可以调用它；它只标记**当前轮成功结束后提交**，因此包含最终回复。工具确认的是安排处理，并不声称已经完成提取。是否调用工具取决于当前模型；管理员可直接使用 `/hmem flush`。
-
-停用不能撤回已经被 Hindsight 接收的后台任务，也不会删除服务端记忆。
 
 ## 持久化与故障处理
 
@@ -88,4 +119,4 @@ uv run pytest -q
 ASTRBOT_SOURCE=/path/to/AstrBot /path/to/AstrBot/.venv/bin/python -m pytest -q
 ```
 
-端到端测试默认跳过。显式设置 `HINDSIGHT_TEST_URL` 和 `HINDSIGHT_TEST_KEY` 后运行 `pytest -q tests/test_live.py`：测试会创建临时 Bank，写入虚构偏好，验证异步提取、操作 ID 去重、召回及会话隔离，最后删除临时 Bank。测试会产生少量 Hindsight 模型调用费用。
+端到端测试默认跳过。显式设置 `HINDSIGHT_TEST_URL` 和 `HINDSIGHT_TEST_KEY` 后运行 `pytest -q tests/test_live.py`：测试会创建临时 Bank，写入虚构偏好，验证异步提取、操作 ID 去重、召回、列表、文本搜索、统计及会话隔离，最后删除临时 Bank。测试会产生少量 Hindsight 模型调用费用。

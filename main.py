@@ -5,6 +5,7 @@ import hashlib
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
 
@@ -14,7 +15,10 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import TextPart
 from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.star.filter.command import GreedyStr
+from astrbot.core.utils.t2i.local_strategy import FontManager
 
+from .connector.cards import Card, display_time, render_card
 from .connector.client import HindsightClient, HindsightError
 from .connector.material import (
     MEMORY_PREFIX,
@@ -26,6 +30,16 @@ from .connector.store import MemoryStore
 from .connector.worker import OutboxWorker
 
 EVENT_KEY = "astrbot_hindsight_turn"
+SKIP_KEY = "astrbot_hindsight_command"
+STATE_LABELS = {
+    "buffered": "待合批",
+    "queued": "排队中",
+    "retry": "待重试",
+    "submitted": "提取中",
+    "completed": "已完成",
+    "failed": "提取失败",
+    "blocked": "已暂停",
+}
 
 
 @dataclass
@@ -39,6 +53,7 @@ class TurnState:
     memory: str = ""
     force: bool = False
     completed: bool = False
+    cancelled: bool = False
 
 
 class HindsightConnector(Star):
@@ -53,6 +68,10 @@ class HindsightConnector(Star):
         self.task = None
         self.wake = asyncio.Event()
         self.active = weakref.WeakValueDictionary()
+        self.recalls = OrderedDict()
+        self.stats_cache = OrderedDict()
+        self.control_lock = asyncio.Lock()
+        self.render_gate = asyncio.Semaphore(2)
 
     async def initialize(self):
         """Open durable state and start the bounded submission worker."""
@@ -136,7 +155,7 @@ class HindsightConnector(Star):
             req: Prepared request, after ordinary context-producing hooks.
         """
         umo = event.unified_msg_origin
-        if not self.enabled(umo) or not self.store:
+        if not self.enabled(umo) or not self.store or event.get_extra(SKIP_KEY):
             return
         state = event.get_extra(EVENT_KEY)
         if state is None:
@@ -153,6 +172,15 @@ class HindsightConnector(Star):
             )
             event.set_extra(EVENT_KEY, state)
             self.active[state.id] = event
+            started = time.monotonic()
+            snapshot = {
+                "at": time.time(),
+                "query": compact_text(req.prompt or "", 160),
+                "status": "未配置服务" if not self.client else "没有查询文本",
+                "count": 0,
+                "memory": "",
+                "body": "",
+            }
             if self.client and req.prompt:
                 try:
                     async with asyncio.timeout(self.config["recall_timeout_seconds"]):
@@ -184,6 +212,12 @@ class HindsightConnector(Star):
                             + body
                             + "\n</hindsight_memory>"
                         )
+                    snapshot.update(
+                        status="已注入" if state.memory else "未命中",
+                        count=len(blocks),
+                        memory=state.memory,
+                        body=body if blocks else "",
+                    )
                 except (
                     HindsightError,
                     TimeoutError,
@@ -191,9 +225,21 @@ class HindsightConnector(Star):
                     TypeError,
                     AttributeError,
                 ) as exc:
+                    snapshot["status"] = (
+                        "召回超时" if isinstance(exc, TimeoutError) else "召回失败"
+                    )
                     self.logger.debug(
                         "Hindsight recall skipped: %s", type(exc).__name__
                     )
+            snapshot["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            if not state.cancelled and self.enabled(umo):
+                self.recalls[umo] = snapshot
+                self.recalls.move_to_end(umo)
+                if len(self.recalls) > 128:
+                    self.recalls.popitem(last=False)
+        if state.cancelled or not self.enabled(umo):
+            self.active.pop(state.id, None)
+            return
         if not state.completed:
             self.active[state.id] = event
         if state.memory and not any(
@@ -235,7 +281,12 @@ class HindsightConnector(Star):
             An honest scheduling acknowledgement, not a persistence claim.
         """
         state = event.get_extra(EVENT_KEY)
-        if not self.enabled(event.unified_msg_origin) or not state or state.completed:
+        if (
+            not self.enabled(event.unified_msg_origin)
+            or not state
+            or state.completed
+            or state.cancelled
+        ):
             return "Memory is unavailable for this turn."
         state.force = True
         return "Scheduled: new visible conversation material will be queued after this turn finishes. Extraction is not yet confirmed."
@@ -252,7 +303,7 @@ class HindsightConnector(Star):
             run_context: Assembled context before the agent's first model call.
         """
         state = event.get_extra(EVENT_KEY)
-        if not state or not state.memory:
+        if not state or not state.memory or state.cancelled:
             return
         for message in reversed(run_context.messages):
             if message.role != "user":
@@ -284,6 +335,7 @@ class HindsightConnector(Star):
         try:
             if (
                 state.completed
+                or state.cancelled
                 or not self.enabled(state.umo)
                 or not resp
                 or resp.role != "assistant"
@@ -302,6 +354,7 @@ class HindsightConnector(Star):
                 original_chars,
                 time.time(),
                 force=state.force,
+                allowed=lambda: self.enabled(state.umo) and not state.cancelled,
             )
             state.completed = True
             state.candidates.clear()
@@ -312,64 +365,405 @@ class HindsightConnector(Star):
             self.active.pop(state.id, None)
             self.wake.set()
 
+    async def _view_result(self, event: AstrMessageEvent, card: Card, images: bool):
+        """Render a bounded local card, with automatic text fallback.
+
+        Args:
+            event: Current event, which owns temporary image cleanup.
+            card: Shared card and text content.
+            images: Whether this invocation prefers an image.
+
+        Returns:
+            An AstrBot image result or readable plain text.
+        """
+        if images and self.config.get("render_images", True):
+            path = self.store.path.parent / "cards" / f"{uuid.uuid4().hex}.png"
+            try:
+                async with self.render_gate:
+                    await asyncio.to_thread(
+                        render_card, card, path, FontManager.get_font
+                    )
+                event.track_temporary_local_file(str(path))
+                return event.image_result(str(path))
+            except Exception as exc:
+                path.unlink(missing_ok=True)
+                self.logger.warning(
+                    "Hindsight card render failed: %s", type(exc).__name__
+                )
+        return event.plain_result(card.text())
+
+    async def _status_card(self, umo: str) -> Card:
+        """Combine local progress with briefly cached, read-only remote counters.
+
+        Args:
+            umo: Current scope, never a caller-provided Bank ID.
+
+        Returns:
+            A card that distinguishes local queue state from remote extraction.
+        """
+        status = await self.store.status(umo)
+        enabled = self.enabled(umo)
+        rounds, chars = self.config["batch_rounds"], self.config["batch_chars"]
+        card = Card("记忆状态", subtitle=umo, badge="已启用" if enabled else "已停用")
+        card.metrics = [
+            {
+                "label": "待合批轮数",
+                "value": f"{status['rounds']} / {rounds}",
+                "progress": status["rounds"] / rounds,
+            },
+            {
+                "label": "增量字符",
+                "value": f"{status['chars']} / {chars}",
+                "progress": status["chars"] / chars,
+            },
+        ]
+        if not enabled:
+            idle = "已暂停；再次开启后重新计算空闲时间。"
+        elif umo in self.active_umos():
+            idle = "对话进行中，等待最终回复后重新计时。"
+        elif status["rounds"]:
+            elapsed = max(0, (time.time() - status["last_activity"]) / 60)
+            idle = f"空闲 {elapsed:.1f} / {self.config['idle_minutes']} 分钟。"
+            if (
+                status["force_flush"]
+                or elapsed >= self.config["idle_minutes"]
+                or status["rounds"] >= rounds
+                or status["chars"] >= chars
+            ):
+                idle += "已满足提交条件，等待后台处理。"
+        else:
+            idle = "暂无待合批材料。"
+        card.sections.append({"title": "提交进度", "text": idle})
+        jobs = status["jobs"]
+        queue = "  ·  ".join(
+            f"{STATE_LABELS.get(state, state)} {jobs.get(state, 0)}"
+            for state in ("queued", "submitted", "completed", "failed", "blocked")
+        )
+        if jobs.get("retry"):
+            queue += f"  ·  待重试 {jobs['retry']}"
+        if status["last_job"]:
+            last = status["last_job"]
+            queue += f"\n最近批次：{display_time(last['created'])} · {STATE_LABELS.get(last['state'], last['state'])}"
+        if status["last_error"]:
+            queue += f"\n最近错误：{status['last_error']}。修正配置后可 /hmem retry。"
+        card.sections.append({"title": "本地队列", "text": queue})
+        remote = (
+            "已停用，暂停服务端查询。已有记忆保留。"
+            if not enabled
+            else "服务未配置，请填写 API 地址与密钥并重载插件。"
+        )
+        if enabled and self.client:
+            cached = self.stats_cache.get(umo)
+            if not cached or time.monotonic() - cached["at"] >= 30:
+                try:
+                    async with asyncio.timeout(3):
+                        data = await self.client.stats(self.store.bank_id(umo))
+                    cached = {"at": time.monotonic(), "data": data, "error": ""}
+                except (HindsightError, TimeoutError) as exc:
+                    cached = {
+                        "at": time.monotonic(),
+                        "data": {},
+                        "error": "查询超时"
+                        if isinstance(exc, TimeoutError)
+                        else str(exc),
+                    }
+                self.stats_cache[umo] = cached
+                self.stats_cache.move_to_end(umo)
+                if len(self.stats_cache) > 128:
+                    self.stats_cache.popitem(last=False)
+            data = cached["data"]
+            if cached["error"]:
+                remote = f"暂时无法读取统计：{cached['error']}。本地队列仍然保留。"
+            elif not data:
+                remote = "尚未建立记忆库；首次提交提取时自动创建。"
+            else:
+                observations = data.get("total_observations", 0)
+                raw_facts = sum(
+                    data.get("nodes_by_fact_type", {}).get(kind, 0)
+                    for kind in ("world", "experience")
+                )
+                card.metrics.extend(
+                    [
+                        {"label": "已提取事实", "value": str(raw_facts)},
+                        {"label": "观察整合", "value": str(observations)},
+                    ]
+                )
+                remote = f"待整合 {data.get('pending_consolidation', 0)} 条 · 整合失败 {data.get('failed_consolidation', 0)} 条\n最近写入：{display_time(data.get('last_memory_write_at'))}\n统计最多缓存 30 秒；提取完成不等于整合完成。"
+        card.sections.append({"title": "Hindsight", "text": remote})
+        card.footer = "查看：recent · find 关键词 · pending · recall\n/hmem help 查看全部指令；末尾加 --text 可复制文字。"
+        return card
+
+    async def _inspection_card(self, umo: str, action: str, argument: str) -> Card:
+        """Build paged memory, outbox and recall views without a generation model.
+
+        Args:
+            umo: Exact current scope.
+            action: One of recent, find, pending or recall.
+            argument: Page number or text search query.
+
+        Returns:
+            A bounded inspection card, including empty and unavailable states.
+        """
+        titles = {
+            "recent": "最近记忆",
+            "find": "搜索记忆",
+            "pending": "待处理材料",
+            "recall": "最近一次召回",
+        }
+        card = Card(titles[action], subtitle=umo, badge="当前会话")
+        if action == "recall":
+            snapshot = self.recalls.get(umo)
+            if not snapshot:
+                card.sections = [
+                    {
+                        "title": "暂无快照",
+                        "text": "本次插件运行尚无该会话的召回记录。快照在重载后清空。",
+                    }
+                ]
+            else:
+                memory = snapshot["memory"]
+                card.badge = snapshot["status"]
+                card.metrics = [
+                    {"label": "召回耗时", "value": f"{snapshot['elapsed_ms']} ms"},
+                    {"label": "注入字符", "value": str(len(memory))},
+                ]
+                card.sections = [
+                    {
+                        "title": "查询",
+                        "meta": display_time(snapshot["at"]),
+                        "text": snapshot["query"] or "无查询文本",
+                    },
+                    {
+                        "title": "实际注入预览",
+                        "tag": f"候选 {snapshot['count']} 条",
+                        "text": compact_text(snapshot["body"], 650)
+                        if memory
+                        else "本轮没有注入记忆。",
+                    },
+                ]
+            card.footer = "读取已有快照，不重新召回。最多保留最近 128 个会话。\n/hmem recall --text 查看可复制文字。"
+            return card
+        page = 1
+        if action in {"recent", "pending"}:
+            try:
+                page = int(argument or "1")
+                if not 1 <= page <= 10000:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(
+                    f"用法：/hmem {action} [页码]，页码为 1～10000。"
+                ) from None
+        if action == "find" and not 1 <= len(argument) <= 200:
+            raise ValueError("用法：/hmem find 关键词，支持空格，最多 200 字。")
+        if action == "pending":
+            data = await self.store.pending(umo, page)
+            card.footer = "这些材料尚未在本地确认提取完成；状态可能滞后。\n/hmem flush 安排提交；/hmem pending 2 翻页。"
+            for index, item in enumerate(data["items"], (page - 1) * 5 + 1):
+                card.sections.append(
+                    {
+                        "title": f"材料 {index}",
+                        "tag": STATE_LABELS.get(item["state"], item["state"]),
+                        "meta": f"{display_time(item['created'])} · {item['chars']} 字符",
+                        "text": item["preview"][:200]
+                        + ("…" if item["chars"] > 200 else ""),
+                    }
+                )
+        else:
+            if not self.enabled(umo):
+                card.sections = [
+                    {
+                        "title": "当前会话已停用",
+                        "text": "已有记忆仍保留。开启后可查看服务端记忆；停用期间不发起远程查询。",
+                    }
+                ]
+                return card
+            if not self.client:
+                card.sections = [
+                    {
+                        "title": "服务未配置",
+                        "text": "请填写 Hindsight API 地址与密钥，并重载插件。",
+                    }
+                ]
+                return card
+            async with asyncio.timeout(3):
+                data = await self.client.list_memories(
+                    self.store.bank_id(umo),
+                    query=argument if action == "find" else "",
+                    page=page,
+                )
+            kinds = {"world": "事实", "experience": "经历", "observation": "观察整合"}
+            for index, item in enumerate(data.get("items", [])[:5], (page - 1) * 5 + 1):
+                text = str(item.get("text", ""))
+                card.sections.append(
+                    {
+                        "title": f"记忆 {index}",
+                        "tag": kinds.get(item.get("fact_type"), "记忆"),
+                        "meta": display_time(
+                            item.get("created_at") or item.get("date")
+                        ),
+                        "text": text[:200] + ("…" if len(text) > 200 else ""),
+                    }
+                )
+            card.footer = (
+                "文本搜索，不运行语义召回或生成模型。"
+                if action == "find"
+                else f"/hmem recent {page + 1} 下一页 · /hmem find 关键词 搜索"
+            )
+            if action == "find":
+                card.subtitle = "关键词：" + argument
+        total = data.get("total", 0)
+        card.badge = f"共 {total} 条" if action == "find" else f"第 {page} 页"
+        card.subtitle += f"\n共 {total} 条 · {'仅显示前' if action == 'find' else '每页最多'} 5 条 · 每条预览 200 字"
+        if not card.sections:
+            card.sections = [
+                {
+                    "title": "暂无结果",
+                    "text": "没有符合条件的内容，或当前页已超出范围。",
+                }
+            ]
+        return card
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("hmem")
-    async def memory_command(self, event: AstrMessageEvent, action: str = "status"):
-        """Manage memory for this exact session: status, enable, disable, flush, retry.
+    async def memory_command(self, event: AstrMessageEvent, args: GreedyStr):
+        """Inspect current-scope memory; use /hmem help for available commands.
 
         Args:
             event: Administrator's current session.
-            action: Management action; defaults to status.
+            args: Entire command tail, including search terms with spaces.
         """
+        event.set_extra(SKIP_KEY, True)
+        event.should_call_llm(False)
         if not event.is_admin():
             yield event.plain_result("此命令仅限 AstrBot 管理员。")
             return
         if not self.store:
             yield event.plain_result("Hindsight 插件尚未初始化。")
             return
+        args = str(args).strip()
+        images = True
+        if args == "--text" or args.endswith(" --text"):
+            args = args.removesuffix("--text").strip()
+            images = False
+        action, _, argument = args.partition(" ")
+        action = {"on": "enable", "off": "disable"}.get(
+            action.lower(), action.lower()
+        ) or "status"
+        argument = argument.strip()
         umo = event.unified_msg_origin
-        if action in {"enable", "disable"}:
-            whitelist = list(self.config.get("umo_whitelist", []))
-            if action == "enable" and umo not in whitelist:
-                whitelist.append(umo)
-            if action == "disable":
-                whitelist = [item for item in whitelist if item != umo]
-            self.config["umo_whitelist"] = whitelist
-            await self.config.save_config_async()
+        if action == "id":
+            yield event.plain_result(f"UMO：{umo}\nBank：{self.store.bank_id(umo)}")
+        elif action in {"enable", "disable"}:
+            if argument:
+                yield event.plain_result(f"用法：/hmem {action}（仅作用于当前会话）")
+                return
+            async with self.control_lock:
+                was_enabled = self.enabled(umo)
+                whitelist = list(self.config.get("umo_whitelist", []))
+                if action == "enable" and not was_enabled:
+                    # Reset only idle timing; ready batches keep their operation IDs.
+                    await self.store.resume_scope(umo, time.time())
+                    whitelist.append(umo)
+                elif action == "disable":
+                    whitelist = [item for item in whitelist if item != umo]
+                    for active in list(self.active.values()):
+                        if active.unified_msg_origin == umo:
+                            state = active.get_extra(EVENT_KEY)
+                            state.cancelled = True
+                            state.candidates.clear()
+                            state.memory = ""
+                            self.active.pop(state.id, None)
+                self.config["umo_whitelist"] = whitelist
+                await self.config.save_config_async()
+                self.stats_cache.pop(umo, None)
             self.wake.set()
-            yield event.plain_result(
-                f"当前 UMO 已{'启用' if action == 'enable' else '停用'}长期记忆：\n{umo}"
-            )
-        elif action == "status":
-            status = await self.store.status(umo)
-            jobs = status["jobs"]
-            yield event.plain_result(
-                f"UMO：{umo}\n"
-                f"记忆：{'启用' if self.enabled(umo) else '停用'}；服务：{'已配置' if self.client else '未配置'}\n"
-                f"Bank：{self.store.bank_id(umo)}\n"
-                f"待合批：{status['rounds']} 轮 / {status['chars']} 字符\n"
-                f"排队：{jobs.get('queued', 0) + jobs.get('retry', 0)}；提取中：{jobs.get('submitted', 0)}；"
-                f"完成：{jobs.get('completed', 0)}；失败：{jobs.get('failed', 0) + jobs.get('blocked', 0)}\n"
-                f"累计原材料：{status['original_chars']} 字符；过滤裁剪后：{status['material_chars']} 字符\n"
-                "提取完成不代表观察整合已经完成。"
-            )
+            if action == "enable":
+                message = (
+                    "当前会话已经启用，保留原有计时与队列。"
+                    if was_enabled
+                    else "已启用当前会话记忆，沿用原记忆库。\n已排队任务恢复；未合批材料保留，重新计算空闲时间，已达轮数/字符阈值则安排提交。\n不补录关闭期间的对话；失败任务需 /hmem retry。"
+                )
+            else:
+                message = "已停用当前会话记忆：停止新采集、召回和后续提交。\n保留已有记忆与待处理材料，本轮未完成的采集作废。\n已发送的请求、已注入的内容及服务端任务无法撤回。用 /hmem enable 恢复。"
+            yield event.plain_result(message)
         elif action in {"flush", "retry"}:
+            if argument:
+                yield event.plain_result(f"用法：/hmem {action}")
+                return
             if not self.enabled(umo):
                 yield event.plain_result("当前 UMO 未启用，请先 /hmem enable。")
                 return
             if action == "flush":
+                status = await self.store.status(umo)
+                active = umo in self.active_umos()
+                if not status["rounds"] and not active:
+                    yield event.plain_result(
+                        "没有新的待合批材料。已有任务可用 /hmem status 查看。"
+                    )
+                    return
                 await self.store.force_flush(umo)
-                for active in list(self.active.values()):
-                    if active.unified_msg_origin == umo:
-                        active.get_extra(EVENT_KEY).force = True
+                for active_event in list(self.active.values()):
+                    if active_event.unified_msg_origin == umo:
+                        active_event.get_extra(EVENT_KEY).force = True
+                message = "已安排当前增量提交；进行中的对话会等最终回复后合批。用 /hmem status 查看结果。"
             else:
+                status = await self.store.status(umo)
+                if not any(
+                    status["jobs"].get(state) for state in ("failed", "blocked")
+                ):
+                    yield event.plain_result("当前会话没有需要重试的失败任务。")
+                    return
                 await self.store.retry_failed(umo)
+                message = "已安排重试当前会话的失败任务。用 /hmem status 查看结果。"
             self.wake.set()
-            yield event.plain_result(
-                "已安排后台处理；进行中的对话会等到最终回复后合批。用 /hmem status 查看结果。"
-            )
+            yield event.plain_result(message)
         else:
-            yield event.plain_result("用法：/hmem status|enable|disable|flush|retry")
+            try:
+                if action == "status":
+                    if argument:
+                        raise ValueError("用法：/hmem status [--text]")
+                    card = await self._status_card(umo)
+                elif action in {"recent", "find", "pending", "recall"}:
+                    if action == "recall" and argument:
+                        raise ValueError(
+                            "用法：/hmem recall [--text]，只查看已有召回快照。"
+                        )
+                    card = await self._inspection_card(umo, action, argument)
+                elif action in {"help", "?"}:
+                    card = Card(
+                        "记忆快捷操作",
+                        subtitle="仅限 AstrBot 管理员 · 只作用于当前会话",
+                        badge="指令帮助",
+                        sections=[
+                            {
+                                "title": "查看状态",
+                                "text": "/hmem 或 /hmem status\n轮数、字符数、空闲进度和提取 / 整合状态。\n/hmem id 复制当前 UMO 和记忆库 ID",
+                            },
+                            {
+                                "title": "查看记忆",
+                                "text": "/hmem recent [页码] 最近记忆\n/hmem find 关键词 文本搜索",
+                            },
+                            {
+                                "title": "核对材料",
+                                "text": "/hmem pending [页码] 待处理材料\n/hmem recall 最近实际注入的记忆",
+                            },
+                            {
+                                "title": "开关与提交",
+                                "text": "/hmem enable（on） 开启 / 恢复\n/hmem disable（off） 暂停并保留数据\n/hmem flush 提交增量\n/hmem retry 重试失败任务",
+                            },
+                        ],
+                        footer="默认本地渲染图片；末尾加 --text 返回文字。\n查看指令不调用生成模型，也不触发记忆采集。",
+                    )
+                else:
+                    raise ValueError("未知操作。使用 /hmem help 查看指令。")
+                yield await self._view_result(event, card, images)
+            except (HindsightError, TimeoutError, ValueError) as exc:
+                message = (
+                    "查询超时，请稍后重试。"
+                    if isinstance(exc, TimeoutError)
+                    else str(exc)
+                )
+                yield event.plain_result(message)
 
     async def terminate(self):
         """Stop background work while retaining unsent increments on disk."""

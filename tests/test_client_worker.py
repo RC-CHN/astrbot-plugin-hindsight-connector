@@ -228,3 +228,75 @@ async def test_unknown_operation_stops_polling_and_keeps_payload(store):
         assert (await cursor.fetchone())[0] == job["payload"]
     finally:
         await client.close()
+
+
+async def test_inspection_uses_get_with_encoded_scoped_parameters():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"items": [], "total": 0})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        await client.list_memories(
+            "current-bank", query="用户 & Python / type?", page=3
+        )
+        await client.stats("current-bank")
+        assert [request.method for request in requests] == ["GET", "GET"]
+        assert requests[0].url.path == "/v1/default/banks/current-bank/memories/list"
+        assert dict(requests[0].url.params) == {
+            "q": "用户 & Python / type?",
+            "limit": "5",
+            "offset": "10",
+            "time_field": "created_at",
+            "state": "valid",
+        }
+        assert requests[1].url.path == "/v1/default/banks/current-bank/stats"
+    finally:
+        await client.close()
+
+
+async def test_missing_bank_inspection_is_empty_without_creation():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(404)
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        assert await client.list_memories("missing") == {"items": [], "total": 0}
+        assert await client.stats("missing") == {}
+        assert all(request.method == "GET" for request in requests)
+    finally:
+        await client.close()
+
+
+async def test_disable_while_checking_retry_does_not_restart_server_operation(store):
+    enabled = True
+    requests = []
+
+    def respond(request):
+        nonlocal enabled
+        requests.append(request)
+        enabled = False
+        return httpx.Response(200, json={"status": "failed"})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        await store.record("scope", "t", "", [("s", "text")], 4, 0, True)
+        await store.prepare_batches(enabled=lambda _: True, active=set(), now=0)
+        job = (await store.due_jobs(0))[0]
+        await store.update_job(job["id"], "retry")
+        await OutboxWorker(store, client, {}, lambda _: enabled, set).tick(0)
+        assert [r.method for r in requests] == ["GET"]
+        assert (await store.status("scope"))["jobs"] == {"retry": 1}
+    finally:
+        await client.close()

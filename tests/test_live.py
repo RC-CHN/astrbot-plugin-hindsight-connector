@@ -68,8 +68,16 @@ async def test_retain_idempotency_and_recall_against_live_service(store):
                 bank, "Which programming language does Mira prefer?", 1200
             )
         assert any("python" in item.get("text", "").lower() for item in recalled)
+        recent = await client.list_memories(bank)
+        assert recent["total"] > 0 and 0 < len(recent["items"]) <= 5
+        found = await client.list_memories(bank, query="Python")
+        assert any("python" in item.get("text", "").lower() for item in found["items"])
+        stats = await client.stats(bank)
+        assert stats["bank_id"] == bank and stats["total_nodes"] > 0
         other = store.bank_id(scope + ":unrelated")
         assert await client.recall(other, "Mira's preferences") == []
+        assert (await client.list_memories(other))["total"] == 0
+        assert await client.stats(other) == {}
     finally:
         try:
             if created:

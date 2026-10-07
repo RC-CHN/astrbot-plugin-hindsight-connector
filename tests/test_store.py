@@ -134,3 +134,42 @@ async def test_backlog_is_split_into_bounded_immutable_documents(store):
         len(json.loads(job["payload"])["items"][0]["content"]) <= 12000 for job in jobs
     )
     assert (await store.status("scope"))["rounds"] == 0
+
+
+async def test_disable_guard_rolls_back_sources_and_turn_at_commit(store):
+    calls = 0
+
+    def allowed():
+        nonlocal calls
+        calls += 1
+        return calls == 1
+
+    assert not await store.record(
+        "scope", "cancelled", "", [("source", "Must roll back")], 14, 0, allowed=allowed
+    )
+    for table in ("turns", "sources", "scopes"):
+        cursor = await store.db.execute(f"SELECT COUNT(*) FROM {table}")
+        assert (await cursor.fetchone())[0] == 0
+
+
+async def test_pending_pages_are_bounded_isolated_and_read_only(store):
+    for i in range(7):
+        await add_turn(store, i, content="x" * 1000)
+    await add_turn(store, 8, umo="other", content="OTHER SCOPE SECRET")
+    before = await store.status("scope")
+    page = await store.pending("scope", 1)
+    assert page["total"] == 7 and len(page["items"]) == 5
+    assert all(len(item["preview"]) <= 201 for item in page["items"])
+    assert len((await store.pending("scope", 2))["items"]) == 2
+    assert await store.status("scope") == before
+
+
+async def test_resume_keeps_bank_and_restarts_idle_without_replaying_history(store):
+    await add_turn(store, 1, now=0)
+    bank = store.bank_id("scope")
+    await store.resume_scope("scope", 10000)
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=10001)
+    assert not await store.due_jobs(10001)
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=11800)
+    assert len(await store.due_jobs(11800)) == 1
+    assert store.bank_id("scope") == bank

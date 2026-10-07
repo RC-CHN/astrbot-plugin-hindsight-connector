@@ -1,0 +1,19 @@
+{
+  "width": 960,
+  "margin": 44,
+  "title_size": 38,
+  "value_size": 31,
+  "body_size": 27,
+  "small_size": 21,
+  "line_height": 41,
+  "background": "#F1F5F4",
+  "surface": "#FFFFFF",
+  "ink": "#18352F",
+  "muted": "#637770",
+  "accent": "#147D68",
+  "accent_soft": "#DDF1E9",
+  "neutral_soft": "#E4EAE7",
+  "warning": "#A45620",
+  "warning_soft": "#FFF0DB",
+  "line": "#DDE7E2"
+}

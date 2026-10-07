@@ -48,13 +48,14 @@ class HindsightClient:
         )
         self.known_banks: set[str] = set()
 
-    async def request(self, method: str, path: str, body=None):
+    async def request(self, method: str, path: str, body=None, *, params=None):
         """Send a request and return JSON without exposing response bodies in errors.
 
         Args:
             method: HTTP method.
             path: Relative API path.
             body: Optional JSON request body.
+            params: Optional query parameters, encoded by the HTTP client.
 
         Returns:
             Parsed response JSON or an empty dictionary for empty responses.
@@ -63,7 +64,7 @@ class HindsightClient:
             HindsightError: On transport, HTTP or invalid JSON failures.
         """
         try:
-            response = await self.http.request(method, path, json=body)
+            response = await self.http.request(method, path, json=body, params=params)
         except httpx.HTTPError:
             raise HindsightError() from None
         if not 200 <= response.status_code < 300:
@@ -130,3 +131,51 @@ class HindsightClient:
     async def close(self):
         """Close pooled connections."""
         await self.http.aclose()
+
+    async def list_memories(self, bank_id: str, *, query: str = "", page: int = 1):
+        """Read a bounded page without running semantic recall or creating a bank.
+
+        Args:
+            bank_id: Current UMO's derived bank identity.
+            query: Optional literal text search.
+            page: One-based page number, with five results per page.
+
+        Returns:
+            The memory page, or an empty page when the bank does not exist.
+        """
+        params = {
+            "limit": 5,
+            "offset": (page - 1) * 5,
+            "time_field": "created_at",
+            "state": "valid",
+        }
+        if query:
+            params["q"] = query
+        try:
+            return await self.request(
+                "GET",
+                f"/v1/default/banks/{quote(bank_id, safe='')}/memories/list",
+                params=params,
+            )
+        except HindsightError as exc:
+            if exc.status == 404:
+                return {"items": [], "total": 0}
+            raise
+
+    async def stats(self, bank_id: str):
+        """Read current bank counters without forcing a costly recomputation.
+
+        Args:
+            bank_id: Current UMO's derived bank identity.
+
+        Returns:
+            Bank counters, or an empty dictionary for a missing bank.
+        """
+        try:
+            return await self.request(
+                "GET", f"/v1/default/banks/{quote(bank_id, safe='')}/stats"
+            )
+        except HindsightError as exc:
+            if exc.status == 404:
+                return {}
+            raise

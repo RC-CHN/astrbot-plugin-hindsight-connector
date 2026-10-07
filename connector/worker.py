@@ -69,6 +69,8 @@ class OutboxWorker:
                     )
                     status = result.get("status")
                     if status == "failed":
+                        if not self.enabled(job["umo"]):
+                            continue
                         await self.client.request(
                             "POST", path + f"/operations/{job_id}/retry"
                         )

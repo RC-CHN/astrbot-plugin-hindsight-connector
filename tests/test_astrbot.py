@@ -39,6 +39,15 @@ class Event:
     def plain_result(self, text):
         return text
 
+    def should_call_llm(self, enabled):
+        self.call_llm = enabled
+
+    def track_temporary_local_file(self, path):
+        self.image_path = path
+
+    def image_result(self, path):
+        return {"image": path}
+
 
 @pytest_asyncio.fixture
 async def plugin(adapter, tmp_path, monkeypatch):
@@ -53,7 +62,10 @@ async def plugin(adapter, tmp_path, monkeypatch):
     with suppress(asyncio.CancelledError):
         await instance.task
     instance.client = SimpleNamespace(
-        recall=AsyncMock(return_value=[{"text": "Prefers Python"}]), close=AsyncMock()
+        recall=AsyncMock(return_value=[{"text": "Prefers Python"}]),
+        close=AsyncMock(),
+        stats=AsyncMock(return_value={}),
+        list_memories=AsyncMock(return_value={"items": [], "total": 0}),
     )
     yield instance
     await instance.terminate()
@@ -254,3 +266,221 @@ async def test_cache_prefix_stays_intact_and_recall_follows_media(adapter, plugi
     assert next_req.contexts == next_before
     assert next_req.func_tool.get_tool("remember_current_context").parameters == schema
     assert "Prefers Python" not in json.dumps(next_req.contexts)
+
+
+def test_real_command_parser_accepts_empty_tail_and_spaced_search(adapter):
+    from astrbot.core.star.filter.command import CommandFilter
+
+    command = CommandFilter(
+        "hmem",
+        handler_md=SimpleNamespace(handler=adapter.HindsightConnector.memory_command),
+    )
+    assert command.validate_and_convert_params([], command.handler_params) == {
+        "args": ""
+    }
+    assert command.validate_and_convert_params(
+        ["find", "Python", "type", "annotations"], command.handler_params
+    ) == {"args": "find Python type annotations"}
+
+
+async def test_disable_during_recall_then_enable_never_captures_that_turn(
+    adapter, plugin
+):
+    from astrbot.core.agent.message import Message
+
+    entered, released = asyncio.Event(), asyncio.Event()
+
+    async def recall(*args):
+        entered.set()
+        await released.wait()
+        return [{"text": "Old memory"}]
+
+    plugin.client.recall = recall
+    event = Event(message_id="in-flight")
+    req = adapter.ProviderRequest(prompt="Do not retain this interrupted turn")
+    task = asyncio.create_task(plugin.prepare_request(event, req))
+    await entered.wait()
+    bank = plugin.store.bank_id("allowed")
+    await anext(plugin.memory_command(Event(message_id="disable"), "disable"))
+    assert event.get_extra(adapter.EVENT_KEY).cancelled
+    assert not plugin.active_umos()
+    await anext(plugin.memory_command(Event(message_id="enable"), "enable"))
+    released.set()
+    await task
+    assert req.extra_user_content_parts == [] and req.func_tool is None
+    run = SimpleNamespace(
+        messages=[
+            Message(role="user", content=req.prompt),
+            Message(role="assistant", content="Finished"),
+        ]
+    )
+    await plugin.finish_turn(
+        event, run, adapter.LLMResponse(role="assistant", completion_text="Finished")
+    )
+    assert (await plugin.store.status("allowed"))["rounds"] == 0
+    assert plugin.store.bank_id("allowed") == bank
+    assert "unavailable" in await plugin.remember_current_context(event)
+
+
+async def test_disable_preserves_queue_and_resume_resets_only_idle_clock(plugin):
+    await plugin.store.record(
+        "allowed", "queued", "", [("q", "Previously queued")], 17, 0, True
+    )
+    await plugin.store.prepare_batches(enabled=plugin.enabled, active=set(), now=1)
+    job = (await plugin.store.due_jobs(1))[0]
+    await plugin.store.record("allowed", "buffer", "", [("b", "Buffered text")], 13, 2)
+    await anext(plugin.memory_command(Event(), "off"))
+    assert not plugin.enabled("allowed")
+    assert (await plugin.store.status("allowed"))["rounds"] == 1
+    await anext(plugin.memory_command(Event(), "on"))
+    resumed = await plugin.store.status("allowed")
+    assert resumed["last_activity"] > 2 and resumed["rounds"] == 1
+    assert (await plugin.store.due_jobs(float("inf")))[0] == job
+    await anext(plugin.memory_command(Event(), "enable"))
+    assert (await plugin.store.status("allowed"))["last_activity"] == resumed[
+        "last_activity"
+    ]
+
+
+async def test_view_commands_skip_llm_and_ingestion(adapter, plugin):
+    event = Event()
+    text = await anext(plugin.memory_command(event, "status --text"))
+    assert "记忆状态" in text and event.call_llm is False
+    req = adapter.ProviderRequest(prompt="/hmem status")
+    await plugin.prepare_request(event, req)
+    assert not plugin.client.recall.called and req.func_tool is None
+    assert event.get_extra(adapter.EVENT_KEY) is None
+
+
+async def test_status_caches_remote_reads_and_disable_stops_them(plugin):
+    plugin.client.stats.return_value = {
+        "nodes_by_fact_type": {"world": 7, "experience": 3},
+        "total_observations": 4,
+        "pending_consolidation": 2,
+        "last_memory_write_at": "2026-10-08T10:00:00Z",
+    }
+    first = await anext(plugin.memory_command(Event(), "status --text"))
+    await anext(plugin.memory_command(Event(), "--text"))
+    assert "已提取事实：10" in first and "待整合 2 条" in first
+    assert plugin.client.stats.await_count == 1
+    await anext(plugin.memory_command(Event(), "disable"))
+    second = await anext(plugin.memory_command(Event(), "status --text"))
+    assert "已停用" in second and plugin.client.stats.await_count == 1
+    await anext(plugin.memory_command(Event(), "recent --text"))
+    assert not plugin.client.list_memories.called
+
+
+async def test_recent_pagination_and_spaced_text_search_stay_in_scope(plugin):
+    plugin.client.list_memories.return_value = {
+        "items": [
+            {
+                "text": "A" * 1000,
+                "fact_type": "observation",
+                "date": "2026-10-08T10:00:00Z",
+            }
+        ],
+        "total": 8,
+    }
+    result = await anext(plugin.memory_command(Event(), "recent 2 --text"))
+    assert "记忆 6" in result and "观察整合" in result
+    assert "A" * 201 not in result
+    plugin.client.list_memories.assert_awaited_with(
+        plugin.store.bank_id("allowed"), query="", page=2
+    )
+    await anext(plugin.memory_command(Event(), "find Python type annotations --text"))
+    plugin.client.list_memories.assert_awaited_with(
+        plugin.store.bank_id("allowed"), query="Python type annotations", page=1
+    )
+    assert not plugin.client.recall.called
+    before = plugin.client.list_memories.await_count
+    invalid = await anext(plugin.memory_command(Event(), "recent -2 --text"))
+    assert "页码" in invalid and plugin.client.list_memories.await_count == before
+
+
+async def test_recall_view_uses_snapshot_and_no_new_network(adapter, plugin):
+    await plugin.prepare_request(
+        Event(), adapter.ProviderRequest(prompt="Which language?")
+    )
+    plugin.client.recall.return_value = [{"text": "Must not appear"}]
+    result = await anext(plugin.memory_command(Event(), "recall --text"))
+    assert "Prefers Python" in result and "Which language?" in result
+    assert "Must not appear" not in result
+    assert plugin.client.recall.await_count == 1
+    assert not plugin.client.stats.called and not plugin.client.list_memories.called
+
+
+async def test_local_card_image_is_registered_for_event_cleanup(plugin):
+    from pathlib import Path
+
+    from PIL import Image
+
+    event = Event()
+    result = await anext(plugin.memory_command(event, "help"))
+    path = Path(result["image"])
+    assert await asyncio.to_thread(path.is_file)
+    assert event.image_path == str(path)
+    with Image.open(path) as card:
+        assert card.width == 960 and 500 < card.height < 3000
+    assert (await asyncio.to_thread(path.stat)).st_mode & 0o777 == 0o600
+    assert not plugin.client.stats.called and not plugin.client.list_memories.called
+
+
+async def test_card_render_failure_and_text_switch_are_readable(
+    adapter, plugin, monkeypatch
+):
+    def fail(*args):
+        raise OSError("Rendering unavailable")
+
+    monkeypatch.setattr(adapter, "render_card", fail)
+    result = await anext(plugin.memory_command(Event(), "help"))
+    assert "记忆快捷操作" in result and "/hmem disable" in result
+    result = await anext(plugin.memory_command(Event(), "pending --text"))
+    assert "暂无结果" in result
+    assert not list((plugin.store.path.parent / "cards").glob("*.png"))
+
+
+async def test_empty_flush_and_retry_give_specific_feedback(plugin):
+    assert "没有新的" in await anext(plugin.memory_command(Event(), "flush"))
+    assert "没有需要重试" in await anext(plugin.memory_command(Event(), "retry"))
+    assert "未知操作" in await anext(plugin.memory_command(Event(), "not-a-command"))
+
+
+async def test_closed_period_is_not_backfilled_after_reenable(adapter, plugin):
+    from astrbot.core.agent.message import Message
+
+    await anext(plugin.memory_command(Event(), "disable"))
+    off_event = Event(message_id="off-message")
+    await plugin.prepare_request(
+        off_event, adapter.ProviderRequest(prompt="OFF PERIOD CONTENT")
+    )
+    assert off_event.get_extra(adapter.EVENT_KEY) is None
+    await anext(plugin.memory_command(Event(), "enable"))
+    on_event = Event(message_id="new-message")
+    req = adapter.ProviderRequest(
+        prompt="New enabled input",
+        contexts=[{"role": "user", "content": "OFF PERIOD CONTENT"}],
+    )
+    await plugin.prepare_request(on_event, req)
+    run = SimpleNamespace(
+        messages=[
+            Message(role="user", content="OFF PERIOD CONTENT"),
+            Message(role="user", content=req.prompt),
+            Message(role="assistant", content="New answer"),
+        ]
+    )
+    await plugin.finish_turn(
+        on_event,
+        run,
+        adapter.LLMResponse(role="assistant", completion_text="New answer"),
+    )
+    preview = await plugin.store.pending("allowed")
+    assert preview["total"] == 1
+    assert "New enabled input" in preview["items"][0]["preview"]
+    assert "OFF PERIOD CONTENT" not in preview["items"][0]["preview"]
+
+
+async def test_id_is_copyable_local_and_stays_in_current_scope(plugin):
+    result = await anext(plugin.memory_command(Event("other-scope"), "id"))
+    assert "other-scope" in result and plugin.store.bank_id("other-scope") in result
+    assert plugin.store.bank_id("allowed") not in result
+    assert not plugin.client.stats.called and not plugin.client.list_memories.called

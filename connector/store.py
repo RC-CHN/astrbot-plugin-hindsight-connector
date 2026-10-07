@@ -77,6 +77,8 @@ class MemoryStore:
         raw_chars: int,
         now: float,
         force: bool = False,
+        *,
+        allowed=None,
     ) -> bool:
         """Atomically capture only unseen sources from a completed turn.
 
@@ -88,11 +90,14 @@ class MemoryStore:
             raw_chars: Eligible source characters before compaction.
             now: Completion timestamp in UTC epoch seconds.
             force: Whether to flush after this completed turn.
+            allowed: Optional live guard, rechecked before committing a turn.
 
         Returns:
             Whether any new material was recorded.
         """
         async with self.lock:
+            if allowed is not None and not allowed():
+                return False
             await self.db.execute("BEGIN IMMEDIATE")
             try:
                 cursor = await self.db.execute(
@@ -127,6 +132,9 @@ class MemoryStore:
                     "last_activity=excluded.last_activity, force_flush=MAX(force_flush, excluded.force_flush)",
                     (umo, now, int(force)),
                 )
+                if allowed is not None and not allowed():
+                    await self.db.rollback()
+                    return False
                 await self.db.commit()
                 return bool(content)
             except BaseException:
@@ -141,6 +149,18 @@ class MemoryStore:
         """
         async with self.lock:
             await self.db.execute("UPDATE scopes SET force_flush=1 WHERE umo=?", (umo,))
+
+    async def resume_scope(self, umo: str, now: float):
+        """Restart idle timing while preserving every existing buffer and job.
+
+        Args:
+            umo: Scope explicitly re-enabled by an administrator.
+            now: Current epoch seconds.
+        """
+        async with self.lock:
+            await self.db.execute(
+                "UPDATE scopes SET last_activity=? WHERE umo=?", (now, umo)
+            )
 
     async def prepare_batches(
         self,
@@ -328,7 +348,51 @@ class MemoryStore:
                 (umo,),
             )
             result["original_chars"], result["material_chars"] = await cursor.fetchone()
+            cursor = await self.db.execute(
+                "SELECT last_activity, force_flush FROM scopes WHERE umo=?", (umo,)
+            )
+            scope = await cursor.fetchone()
+            result["last_activity"] = scope["last_activity"] if scope else None
+            result["force_flush"] = bool(scope["force_flush"]) if scope else False
+            cursor = await self.db.execute(
+                "SELECT state, created, error FROM batches WHERE umo=? ORDER BY created DESC, rowid DESC LIMIT 1",
+                (umo,),
+            )
+            last_job = await cursor.fetchone()
+            result["last_job"] = dict(last_job) if last_job else None
+            cursor = await self.db.execute(
+                "SELECT error FROM batches WHERE umo=? AND error<>'' ORDER BY created DESC, rowid DESC LIMIT 1",
+                (umo,),
+            )
+            error = await cursor.fetchone()
+            result["last_error"] = error["error"] if error else ""
             return result
+
+    async def pending(self, umo: str, page: int = 1):
+        """Read previews of unfinished material without mutating the outbox.
+
+        Args:
+            umo: Exact administrator-selected current scope.
+            page: One-based page number with five turns per page.
+
+        Returns:
+            Unfinished turn count and bounded snippets with their local states.
+        """
+        async with self.lock:
+            cursor = await self.db.execute(
+                "SELECT COUNT(*) FROM turns WHERE umo=? AND content<>''", (umo,)
+            )
+            total = (await cursor.fetchone())[0]
+            cursor = await self.db.execute(
+                "SELECT t.created, SUBSTR(t.content,1,201) AS preview, t.chars, "
+                "COALESCE(b.state,'buffered') AS state FROM turns t LEFT JOIN batches b ON b.id=t.batch_id "
+                "WHERE t.umo=? AND t.content<>'' ORDER BY t.created DESC, t.rowid DESC LIMIT 5 OFFSET ?",
+                (umo, (page - 1) * 5),
+            )
+            return {
+                "total": total,
+                "items": [dict(row) for row in await cursor.fetchall()],
+            }
 
     async def close(self):
         """Close the database after stopping the background worker."""

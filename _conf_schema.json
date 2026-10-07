@@ -54,6 +54,12 @@
     "default": 2.0,
     "hint": "0.1～15。超时或失败时继续正常聊天。"
   },
+  "render_images": {
+    "description": "查看指令使用卡片图片",
+    "type": "bool",
+    "default": true,
+    "hint": "本地渲染，不调用外部文转图服务。失败自动回退文字；指令末尾加 --text 可临时使用文字。使用 AstrBot 中文字体。"
+  },
   "remember_tool": {
     "description": "提供记住当前上下文工具",
     "type": "bool",
