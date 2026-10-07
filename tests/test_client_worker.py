@@ -1,0 +1,230 @@
+"""Exercise retries with immutable operation IDs, not duplicate extractions."""
+
+import json
+
+import httpx
+import pytest
+
+from connector.client import HindsightClient, HindsightError
+from connector.worker import OutboxWorker
+
+
+async def test_read_does_not_create_a_missing_bank():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(404)
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        assert await client.recall("missing", "query") == []
+        assert len(requests) == 1
+        assert requests[0].url.path.endswith("/memories/recall")
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("exists", [True, False])
+async def test_preserves_existing_bank_configuration(exists):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            200 if exists or request.method == "PUT" else 404, json={}
+        )
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        await client.ensure_bank("bank", "label")
+        await client.ensure_bank("bank", "label")
+        assert [r.method for r in requests] == (["GET"] if exists else ["GET", "PUT"])
+        assert requests[0].url.path.endswith("/config")
+    finally:
+        await client.close()
+
+
+async def test_lost_ack_retries_same_operation_and_body_then_clears_material(store):
+    bodies = []
+
+    def respond(request):
+        if request.method == "POST":
+            body = json.loads(request.content)
+            bodies.append(body)
+            if len(bodies) == 1:
+                raise httpx.ReadTimeout(
+                    "secret body must not appear in errors", request=request
+                )
+            return httpx.Response(200, json={"operation_id": body["operation_id"]})
+        if "/operations/" in request.url.path:
+            return httpx.Response(200, json={"status": "completed"})
+        return httpx.Response(200, json={})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    worker = OutboxWorker(store, client, {}, lambda _: True, set)
+    try:
+        await store.record(
+            "scope", "turn", "conversation", [("source", "Use Python")], 10, 0, True
+        )
+        await worker.tick(0)
+        assert (await store.status("scope"))["jobs"] == {"queued": 1}
+        await worker.tick(10)
+        assert bodies[0] == bodies[1]
+        assert (await store.status("scope"))["jobs"] == {"submitted": 1}
+        await worker.tick(20)
+        assert (await store.status("scope"))["jobs"] == {"completed": 1}
+        assert len(bodies) == 2
+    finally:
+        await client.close()
+
+
+async def test_disabled_jobs_do_not_block_enabled_queues(store):
+    enabled = True
+    for i in range(22):
+        scope = "allowed" if i == 21 else f"disabled-{i}"
+        await store.record(scope, str(i), "", [(str(i), "text")], 4, i, True)
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=50)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            200, json=json.loads(request.content) if request.method == "POST" else {}
+        )
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    worker = OutboxWorker(
+        store, client, {}, lambda umo: enabled and umo == "allowed", set
+    )
+    try:
+        enabled = False
+        await worker.tick(100)
+        assert requests == []
+        enabled = True
+        await worker.tick(101)
+        assert len(requests) == 2
+        assert (await store.status("allowed"))["jobs"] == {"submitted": 1}
+        assert (await store.status("disabled-0"))["jobs"] == {"queued": 1}
+    finally:
+        await client.close()
+
+
+async def test_failed_extraction_requires_explicit_retry(store):
+    methods = []
+
+    def respond(request):
+        methods.append((request.method, request.url.path))
+        if request.url.path.endswith("/memories"):
+            return httpx.Response(200, json=json.loads(request.content))
+        if request.url.path.endswith("/retry"):
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={"status": "failed"})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    worker = OutboxWorker(store, client, {}, lambda _: True, set)
+    try:
+        await store.record("scope", "t", "", [("source", "text")], 4, 0, True)
+        await worker.tick(0)
+        await worker.tick(10)
+        assert (await store.status("scope"))["jobs"] == {"failed": 1}
+        before = len(methods)
+        await worker.tick(1000)
+        assert len(methods) == before
+        await store.retry_failed("scope")
+        await worker.tick(1001)
+        assert methods[-1][0] == "POST" and methods[-1][1].endswith("/retry")
+    finally:
+        await client.close()
+
+
+async def test_auth_failure_stops_and_error_never_contains_body(store):
+    client = HindsightClient(
+        "https://memory.example",
+        "test-key",
+        httpx.MockTransport(lambda _: httpx.Response(401, text="SENSITIVE")),
+    )
+    try:
+        with pytest.raises(HindsightError, match="HTTP 401") as error:
+            await client.request("GET", "/test")
+        assert "SENSITIVE" not in str(error.value)
+        await store.record("scope", "t", "", [("s", "text")], 4, 0, True)
+        await OutboxWorker(store, client, {}, lambda _: True, set).tick(0)
+        assert (await store.status("scope"))["jobs"] == {"blocked": 1}
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///tmp/key",
+        "https://user:password@example.com",
+        "https://example.com?token=hidden",
+    ],
+)
+def test_endpoint_validation(url):
+    with pytest.raises(ValueError):
+        HindsightClient(url, "test-key")
+
+
+async def test_lost_retry_ack_is_polled_before_retrying_again(store):
+    server_state, retry_calls = "failed", 0
+
+    def respond(request):
+        nonlocal server_state, retry_calls
+        if request.url.path.endswith("/retry"):
+            retry_calls += 1
+            server_state = "processing"
+            raise httpx.ReadTimeout("lost acknowledgement", request=request)
+        return httpx.Response(200, json={"status": server_state})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    worker = OutboxWorker(store, client, {}, lambda _: True, set)
+    try:
+        await store.record("scope", "t", "", [("source", "text")], 4, 0, True)
+        await store.prepare_batches(enabled=lambda _: True, active=set(), now=0)
+        job = (await store.due_jobs(0))[0]
+        await store.update_job(job["id"], "failed")
+        await store.retry_failed("scope")
+        await worker.tick(0)
+        await worker.tick(10)
+        assert retry_calls == 1
+        assert (await store.status("scope"))["jobs"] == {"submitted": 1}
+    finally:
+        await client.close()
+
+
+async def test_unknown_operation_stops_polling_and_keeps_payload(store):
+    client = HindsightClient(
+        "https://memory.example",
+        "test-key",
+        httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"status": "not_found"})
+        ),
+    )
+    try:
+        await store.record("scope", "t", "", [("s", "text")], 4, 0, True)
+        await store.prepare_batches(enabled=lambda _: True, active=set(), now=0)
+        job = (await store.due_jobs(0))[0]
+        await store.update_job(job["id"], "submitted")
+        await OutboxWorker(store, client, {}, lambda _: True, set).tick(0)
+        assert (await store.status("scope"))["jobs"] == {"blocked": 1}
+        cursor = await store.db.execute(
+            "SELECT payload FROM batches WHERE id=?", (job["id"],)
+        )
+        assert (await cursor.fetchone())[0] == job["payload"]
+    finally:
+        await client.close()

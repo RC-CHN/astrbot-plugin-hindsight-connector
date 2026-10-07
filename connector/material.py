@@ -1,0 +1,141 @@
+"""Bounded extraction of conversation text without reading tool results."""
+
+import hashlib
+import re
+from collections.abc import Iterable
+from typing import Any
+
+MEMORY_PREFIX = "<hindsight_memory>"
+OMITTED = "\n[Long content omitted]\n"
+FENCE = re.compile(r"(?ms)^\s*(`{3,}|~{3,})[^\n]*\n.*?(?:^\s*\1\s*$|\Z)")
+
+
+def text_parts(content: Any) -> list[str]:
+    """Extract ordinary text parts, excluding temporary and recalled material.
+
+    Args:
+        content: An AstrBot message content string or list of content parts.
+
+    Returns:
+        Eligible original text blocks, without binary data or reasoning.
+    """
+    if isinstance(content, str):
+        return [content] if not content.startswith(MEMORY_PREFIX) else []
+    parts = []
+    for part in content or []:
+        if isinstance(part, dict):
+            kind, text = part.get("type"), part.get("text", "")
+            temporary = part.get("_no_save", False)
+        else:
+            kind, text = getattr(part, "type", None), getattr(part, "text", "")
+            temporary = getattr(part, "_no_save", False)
+        if (
+            kind == "text"
+            and isinstance(text, str)
+            and not temporary
+            and not text.startswith(MEMORY_PREFIX)
+        ):
+            parts.append(text)
+    return parts
+
+
+def compact_text(text: str, limit: int) -> str:
+    """Bound text while folding large fenced code and oversized lines.
+
+    Args:
+        text: Original model-visible text.
+        limit: Maximum output characters, including omission markers.
+
+    Returns:
+        Deterministic text with explicit markers wherever content was omitted.
+    """
+    text = FENCE.sub(
+        lambda match: "[Code block omitted]" if len(match[0]) > 400 else match[0],
+        text,
+    )
+    text = "\n".join(
+        line if len(line) <= 600 else line[:160] + " [Long line omitted]"
+        for line in text.splitlines()
+    ).strip()
+    if len(text) <= limit:
+        return text
+    remaining = max(0, limit - len(OMITTED))
+    head = remaining * 2 // 3
+    tail = remaining - head
+    return (text[:head] + OMITTED + (text[-tail:] if tail else ""))[:limit]
+
+
+def collect_material(
+    candidates: list[tuple[str, str]],
+    messages: Iterable[Any],
+    final_text: str,
+    turn_id: str,
+    limit: int = 6000,
+) -> tuple[list[tuple[str, str]], int]:
+    """Keep prepared input only if it survived into the completed run context.
+
+    Args:
+        candidates: Input kind and original text captured before recall injection.
+        messages: Final messages maintained by AstrBot's agent runner.
+        final_text: The successful final assistant answer, without reasoning.
+        turn_id: Stable identifier of the originating platform event.
+        limit: Maximum combined material characters for this turn.
+
+    Returns:
+        Source-keyed compact material and the eligible original character count.
+    """
+    visible: set[str] = set()
+    final_visible: set[str] = set()
+    for message in messages:
+        if isinstance(message, dict):
+            role, content = message.get("role"), message.get("content")
+            calls, temporary = message.get("tool_calls"), message.get("_no_save")
+        else:
+            role, content = (
+                getattr(message, "role", None),
+                getattr(message, "content", None),
+            )
+            calls, temporary = (
+                getattr(message, "tool_calls", None),
+                getattr(message, "_no_save", False),
+            )
+        if temporary:
+            continue
+        if role == "user":
+            visible.update(text_parts(content))
+        elif role == "assistant" and not calls:
+            final_visible.update(text_parts(content))
+
+    eligible: list[tuple[str, str]] = []
+    for index, (kind, text) in enumerate(candidates):
+        if text and text in visible:
+            # Context blocks can reappear across turns; user utterances are occurrences.
+            source = (
+                f"context:{hashlib.sha256(text.encode()).hexdigest()}"
+                if kind == "context"
+                else f"turn:{turn_id}:input:{index}"
+            )
+            eligible.append((source, "[User context]\n" + text))
+    if final_text and final_text in final_visible:
+        eligible.append(
+            (f"turn:{turn_id}:answer", "[Assistant final answer]\n" + final_text)
+        )
+    original_chars = sum(len(text) for _, text in eligible)
+    if not eligible:
+        return [], original_chars
+
+    # Reserve space for the final answer and divide input budget fairly among blocks.
+    has_answer = eligible[-1][0].endswith(":answer")
+    input_count = len(eligible) - int(has_answer)
+    answer_budget = min(2400, limit // 2) if has_answer and input_count else limit
+    input_budget = limit - answer_budget if has_answer else limit
+    result = []
+    for key, text in eligible:
+        budget = (
+            answer_budget
+            if key.endswith(":answer")
+            else input_budget // max(1, input_count)
+        )
+        if budget >= 80:
+            result.append((key, compact_text(text, budget)))
+    return result, original_chars

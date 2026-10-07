@@ -1,0 +1,63 @@
+{
+  "base_url": {
+    "description": "Hindsight API 地址",
+    "type": "string",
+    "default": "",
+    "hint": "填写 API 服务根地址（包含协议和端口），不要填控制台地址或追加 /v1。修改后重载插件。"
+  },
+  "api_key": {
+    "description": "Hindsight API 密钥",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "填写 Hindsight 的 API Bearer Key，不是生成模型的 NewAPI Key。修改后重载插件。"
+  },
+  "umo_whitelist": {
+    "description": "启用长期记忆的 UMO 白名单",
+    "type": "list",
+    "default": [],
+    "hint": "完整、精确匹配，留空时所有会话均不启用。管理员可在目标私聊或群聊执行 /hmem enable。不同 UMO 的记忆相互隔离。"
+  },
+  "batch_rounds": {
+    "description": "合批轮数",
+    "type": "int",
+    "default": 15,
+    "hint": "累计完成多少轮含新材料的对话后提交。与空闲时间、字符数任一满足即触发。1～1000。"
+  },
+  "idle_minutes": {
+    "description": "空闲提交时间（分钟）",
+    "type": "int",
+    "default": 30,
+    "hint": "从最后一轮完成时计时；Agent 运行期间暂停合批。1～1440。"
+  },
+  "batch_chars": {
+    "description": "增量字符数阈值",
+    "type": "int",
+    "default": 6000,
+    "hint": "只计算过滤、去重、裁剪后的待提交材料，不计算工具结果和推理。500～50000；字符数不等于 token 数。"
+  },
+  "recall_top_k": {
+    "description": "每轮最多召回条数",
+    "type": "int",
+    "default": 5,
+    "hint": "1～20。只临时注入当前用户消息，不写入系统提示词或持久历史。"
+  },
+  "recall_max_tokens": {
+    "description": "Hindsight 召回 token 预算",
+    "type": "int",
+    "default": 1200,
+    "hint": "128～8192。另有本地 4800 字符上限；包装说明会额外占用少量 token。"
+  },
+  "recall_timeout_seconds": {
+    "description": "召回超时（秒）",
+    "type": "float",
+    "default": 2.0,
+    "hint": "0.1～15。超时或失败时继续正常聊天。"
+  },
+  "remember_tool": {
+    "description": "提供记住当前上下文工具",
+    "type": "bool",
+    "default": true,
+    "hint": "仅在白名单会话提供 remember_current_context()。无参数，当前轮结束后异步提取；不会额外调用模型总结。"
+  }
+}

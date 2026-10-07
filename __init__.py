@@ -1,0 +1,1 @@
+"""AstrBot Hindsight connector plugin."""
