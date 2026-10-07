@@ -6,7 +6,7 @@
 
 ## 安装与配置
 
-要求 Python 3.12+、AstrBot `>=4.29.0-beta.1,<5`，使用 AstrBot 内置 Agent runner。已针对 AstrBot 4.29.0-beta.1 的真实源码测试事件注册、工具执行器和历史序列化。第三方 Agent runner 如果不提供相同完成事件和上下文，不能保证采集。
+要求 Python 3.12+、AstrBot `>=4.28.0,<5`，使用 AstrBot 内置 Agent runner。已针对 AstrBot 4.28.0 和 4.29.0-beta.1 的真实源码测试事件注册、工具执行器、历史序列化、图片回复和管理员命令权限。第三方 Agent runner 如果不提供相同完成事件和上下文，不能保证采集。
 
 1. 填写 Hindsight **API 服务根地址**和 **Hindsight API Bearer Key**，然后重载插件。这里不是控制台地址，也不是 NewAPI 的模型密钥。
 2. 在目标私聊或群聊中，由 AstrBot 管理员执行 `/hmem enable`。也可以把 `/sid` 显示的完整 UMO 填入白名单。
