@@ -8,10 +8,6 @@
 
 要求 Python 3.12+、AstrBot `>=4.29.0-beta.1,<5`，使用 AstrBot 内置 Agent runner。已针对 AstrBot 4.29.0-beta.1 的真实源码测试事件注册、工具执行器和历史序列化。第三方 Agent runner 如果不提供相同完成事件和上下文，不能保证采集。
 
-仓库目前为 private。可以在有仓库权限的电脑下载 ZIP，再通过 AstrBot 插件管理上传安装；也可以让 AstrBot 运行账户配置 GitHub 访问权限后从仓库安装。不要把 GitHub Token 写进插件配置或仓库 URL。
-
-标准插件入口为 `main.py`，依赖见 `requirements.txt`，元数据在 `metadata.yaml`，WebUI 配置由 `_conf_schema.json` 提供；不修改 AstrBot 本体。
-
 1. 填写 Hindsight **API 服务根地址**和 **Hindsight API Bearer Key**，然后重载插件。这里不是控制台地址，也不是 NewAPI 的模型密钥。
 2. 在目标私聊或群聊中，由 AstrBot 管理员执行 `/hmem enable`。也可以把 `/sid` 显示的完整 UMO 填入白名单。
 3. 用 `/hmem status` 查看当前会话的 Bank、增量缓冲和提取状态。
