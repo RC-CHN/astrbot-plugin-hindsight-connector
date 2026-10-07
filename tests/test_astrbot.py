@@ -154,6 +154,7 @@ async def test_real_tool_executor_marks_flush_and_final_response_is_retained(
             )
         ],
     )
+    await plugin.place_recall_last(event, run)
     result = [value async for value in FunctionToolExecutor.execute(tool, run)]
     assert result and "Scheduled" in str(result)
     assert event.get_extra(adapter.EVENT_KEY).force
@@ -585,9 +586,10 @@ async def test_closed_period_is_not_backfilled_after_reenable(adapter, plugin):
         messages=[
             Message(role="user", content="OFF PERIOD CONTENT"),
             Message(role="user", content=req.prompt),
-            Message(role="assistant", content="New answer"),
         ]
     )
+    await plugin.place_recall_last(on_event, run)
+    run.messages.append(Message(role="assistant", content="New answer"))
     await plugin.finish_turn(
         on_event,
         run,
@@ -604,3 +606,194 @@ async def test_id_is_copyable_local_and_stays_in_current_scope(plugin):
     assert "other-scope" in result and plugin.store.bank_id("other-scope") in result
     assert plugin.store.bank_id("allowed") not in result
     assert not plugin.client.diagnose.called and not plugin.client.list_memories.called
+
+
+@pytest.mark.parametrize("extra_users,tool_calls", [(0, 20), (1, 0), (2, 8)])
+async def test_rounds_follow_new_user_boundaries_without_counting_history_or_tools(
+    adapter, plugin, extra_users, tool_calls
+):
+    from astrbot.core.agent.message import Message, ToolCall
+
+    event = Event()
+    req = adapter.ProviderRequest(prompt="Current request")
+    plugin.client.recall.return_value = []
+    await plugin.prepare_request(event, req)
+    run = SimpleNamespace(
+        messages=[
+            Message(role="system", content="Stable system"),
+            Message(role="user", content="Old history"),
+            Message(role="assistant", content="Old answer"),
+            Message(role="user", content=req.prompt),
+        ]
+    )
+    await plugin.place_recall_last(event, run)
+    for index in range(tool_calls):
+        run.messages.extend(
+            [
+                Message(
+                    role="assistant",
+                    tool_calls=[
+                        ToolCall(
+                            id=str(index),
+                            function=ToolCall.FunctionBody(
+                                name="read_file", arguments='{"path":"SECRET_PATH"}'
+                            ),
+                        )
+                    ],
+                ),
+                Message(
+                    role="tool", tool_call_id=str(index), content="SECRET_TOOL_RESULT"
+                ),
+            ]
+        )
+    run.messages.extend(
+        Message(role="user", content=f"Follow-up {index}")
+        for index in range(extra_users)
+    )
+    run.messages.extend(
+        [
+            Message(role="assistant", content="Intermediate explanation"),
+            Message(role="assistant", content="Done"),
+        ]
+    )
+    before = [message.model_dump() for message in run.messages]
+    resp = adapter.LLMResponse(role="assistant", completion_text="Done")
+    await plugin.finish_turn(event, run, resp)
+    assert (await plugin.store.status("allowed"))["rounds"] == 1 + extra_users
+    assert [message.model_dump() for message in run.messages] == before
+    assert event.get_extra(adapter.EVENT_KEY).user_message is None
+    pending = await plugin.store.pending("allowed")
+    assert pending["total"] == 1
+    content = pending["items"][0]["preview"]
+    assert "Current request" in content and "Done" in content
+    for excluded in (
+        "SECRET",
+        "Old history",
+        "Old answer",
+        "Intermediate explanation",
+        "Follow-up",
+    ):
+        assert excluded not in content
+    await plugin.finish_turn(event, run, resp)
+    assert (await plugin.store.status("allowed"))["rounds"] == 1 + extra_users
+
+
+async def test_compaction_does_not_count_summary_users_as_new_rounds(adapter, plugin):
+    from astrbot.core.agent.message import Message
+
+    event = Event()
+    await plugin.prepare_request(
+        event, adapter.ProviderRequest(prompt="Original request")
+    )
+    run = SimpleNamespace(messages=[Message(role="user", content="Original request")])
+    await plugin.place_recall_last(event, run)
+    run.messages = [
+        Message(role="user", content="Generated summary"),
+        Message(role="assistant", content="Acknowledged"),
+        Message(role="user", content="Another synthetic user"),
+        Message(role="assistant", content="Done"),
+    ]
+    await plugin.finish_turn(
+        event, run, adapter.LLMResponse(role="assistant", completion_text="Done")
+    )
+    assert (await plugin.store.status("allowed"))["rounds"] == 1
+    preview = (await plugin.store.pending("allowed"))["items"][0]["preview"]
+    assert (
+        "Done" in preview
+        and "summary" not in preview
+        and "Original request" not in preview
+    )
+
+
+async def test_missing_agent_start_does_not_invent_a_user_round(adapter, plugin):
+    from astrbot.core.agent.message import Message
+
+    event = Event()
+    await plugin.prepare_request(event, adapter.ProviderRequest(prompt="New input"))
+    run = SimpleNamespace(messages=[Message(role="assistant", content="Done")])
+    await plugin.finish_turn(
+        event, run, adapter.LLMResponse(role="assistant", completion_text="Done")
+    )
+    status = await plugin.store.status("allowed")
+    assert status["rounds"] == 0 and status["chars"] == 0
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["<custom_rule>Use plain language.</custom_rule>\n", "RULE\n{{prompt}}\nEND"],
+)
+async def test_configured_template_removed_only_from_memory_with_source_times(
+    adapter, plugin, template
+):
+    from datetime import datetime
+
+    from astrbot.core.agent.message import Message
+
+    plugin.context.get_config = lambda **kwargs: {
+        "timezone": "Asia/Shanghai",
+        "provider_settings": {"prompt_prefix": template},
+    }
+    original = "Remember: I prefer Python. Literal <sys_instruct> is my input."
+    prepared = (
+        template.replace("{{prompt}}", original)
+        if "{{prompt}}" in template
+        else template + original
+    )
+    event = Event()
+    event.message_obj.timestamp = datetime.fromisoformat(
+        "2026-10-08T00:30:00+08:00"
+    ).timestamp()
+    req = adapter.ProviderRequest(
+        prompt=prepared,
+        system_prompt="Stable system",
+        contexts=[{"role": "user", "content": "Old input"}],
+    )
+    await plugin.prepare_request(event, req)
+    plugin.client.recall.assert_awaited_once_with(
+        plugin.store.bank_id("allowed"), original, 1200
+    )
+    assert req.prompt == prepared and req.system_prompt == "Stable system"
+    assert req.contexts == [{"role": "user", "content": "Old input"}]
+    run = SimpleNamespace(
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    adapter.TextPart(text=prepared),
+                    *req.extra_user_content_parts,
+                ],
+            )
+        ]
+    )
+    await plugin.place_recall_last(event, run)
+    before = run.messages[0].model_dump()
+    run.messages.append(Message(role="assistant", content="Understood"))
+    await plugin.finish_turn(
+        event, run, adapter.LLMResponse(role="assistant", completion_text="Understood")
+    )
+    assert run.messages[0].model_dump() == before
+    await plugin.store.force_flush("allowed")
+    await plugin.store.prepare_batches(
+        enabled=lambda _: True, active=set(), now=event.message_obj.timestamp + 100
+    )
+    job = (await plugin.store.due_jobs(float("inf")))[0]
+    item = json.loads(job["payload"])["items"][0]
+    assert original in item["content"] and "Use plain language" not in item["content"]
+    assert "RULE" not in item["content"] and "Stable system" not in item["content"]
+    assert "2026-10-08T00:30:00+08:00 (Asia/Shanghai)" in item["content"]
+    origin = json.loads(item["metadata"]["source_increments"])[0]
+    assert origin["message_id"] == "message-1"
+    assert origin["user_message_at"] == "2026-10-07T16:30:00+00:00"
+    assert origin["timezone"] == "Asia/Shanghai"
+    assert item["metadata"]["message_time_coverage"] == "complete"
+
+
+async def test_invalid_source_time_stays_unknown_and_invalid_timezone_falls_back(
+    adapter, plugin
+):
+    plugin.context.get_config = lambda **kwargs: {"timezone": "Not/AZone"}
+    event = Event()
+    event.message_obj.timestamp = "unknown"
+    await plugin.prepare_request(event, adapter.ProviderRequest(prompt="Visible input"))
+    origin = event.get_extra(adapter.EVENT_KEY).source_metadata
+    assert "user_message_at" not in origin and origin["timezone"] == "UTC"

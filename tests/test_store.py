@@ -29,6 +29,124 @@ async def test_completed_round_threshold(store, count, expected):
     assert len(await store.due_jobs(100)) == expected
 
 
+async def test_multiple_user_rounds_in_one_increment_reach_threshold_once(store):
+    for index in range(13):
+        await add_turn(store, index)
+    await store.record(
+        "scope",
+        "multi-user",
+        "conversation",
+        [("multi", "New material")],
+        12,
+        14,
+        round_count=2,
+    )
+    assert (await store.status("scope"))["rounds"] == 15
+    await store.record(
+        "scope",
+        "multi-user",
+        "conversation",
+        [("multi", "New material")],
+        12,
+        14,
+        round_count=2,
+    )
+    assert (await store.status("scope"))["rounds"] == 15
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=15)
+    assert len(await store.due_jobs(15)) == 1
+    assert (await store.status("scope"))["rounds"] == 0
+
+
+async def test_legacy_database_keeps_pending_data_bank_and_queued_payload(tmp_path):
+    path = tmp_path / "memory.sqlite3"
+    old = MemoryStore(path)
+    await old.open()
+    await add_turn(old, 1, force=True)
+    await old.prepare_batches(enabled=lambda _: True, active=set(), now=10)
+    job = (await old.due_jobs(10))[0]
+    await add_turn(old, 2, content="Still pending")
+    bank = old.bank_id("scope")
+    await old.db.execute("ALTER TABLE turns DROP COLUMN round_count")
+    await old.db.execute("ALTER TABLE turns DROP COLUMN source_meta")
+    await old.close()
+    migrated = MemoryStore(path)
+    await migrated.open()
+    try:
+        assert migrated.bank_id("scope") == bank
+        assert (await migrated.status("scope"))["rounds"] == 1
+        assert (await migrated.due_jobs(10))[0] == job
+        await migrated.record(
+            "scope", "new", "", [("new", "Two user rounds")], 15, 20, round_count=2
+        )
+        assert (await migrated.status("scope"))["rounds"] == 3
+    finally:
+        await migrated.close()
+    reopened = MemoryStore(path)
+    await reopened.open()
+    try:
+        assert (await reopened.status("scope"))["rounds"] == 3
+    finally:
+        await reopened.close()
+
+
+async def test_batch_keeps_event_times_timezones_and_every_conversation_identity(store):
+    from datetime import UTC, datetime
+
+    first = datetime(2026, 10, 7, 17, 30, tzinfo=UTC).timestamp()
+    for i, cid in enumerate(("conversation-before-reset", "conversation-after-reset")):
+        await store.record(
+            "scope",
+            f"turn-{i}",
+            cid,
+            [(f"source-{i}", "Keep this preference")],
+            20,
+            first + 120 + i * 600,
+            force=True,
+            round_count=i + 1,
+            source_metadata={
+                "message_id": f"message-{i}",
+                "user_message_at": datetime.fromtimestamp(
+                    first + i * 600, UTC
+                ).isoformat(),
+                "capture_started_at": datetime.fromtimestamp(
+                    first + 5 + i * 600, UTC
+                ).isoformat(),
+                "timezone": "Asia/Shanghai",
+            },
+        )
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=first + 3600)
+    job = (await store.due_jobs(first + 3600))[0]
+    item = json.loads(job["payload"])["items"][0]
+    meta = item["metadata"]
+    assert all(isinstance(value, str) for value in meta.values())
+    assert "conversation_id" not in meta
+    assert set(json.loads(meta["conversation_ids"])) == {
+        "conversation-before-reset",
+        "conversation-after-reset",
+    }
+    assert meta["user_rounds"] == "3" and meta["message_time_coverage"] == "complete"
+    assert item["timestamp"] == "2026-10-07T17:40:00+00:00"
+    assert meta["batched_at"] == "2026-10-07T18:30:00+00:00"
+    origins = json.loads(meta["source_increments"])
+    assert [o["message_id"] for o in origins] == ["message-0", "message-1"]
+    assert origins[0]["capture_started_at"] == "2026-10-07T17:30:05+00:00"
+    assert origins[0]["capture_completed_at"] == "2026-10-07T17:32:00+00:00"
+    assert "2026-10-08T01:30:00+08:00" in item["content"]
+    assert "Asia/Shanghai" in item["content"]
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=first + 7200)
+    assert (await store.due_jobs(first + 7200))[0]["payload"] == job["payload"]
+
+
+async def test_unknown_platform_time_is_not_invented(store):
+    await add_turn(store, 1, now=100, force=True)
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=200)
+    item = json.loads((await store.due_jobs(200))[0]["payload"])["items"][0]
+    assert item["metadata"]["message_time_coverage"] == "partial"
+    assert "first_message_at" not in item["metadata"]
+    assert "User message time unknown" in item["content"]
+    assert "user_message_at" not in json.loads(item["metadata"]["source_increments"])[0]
+
+
 async def test_idle_resets_at_completion_and_pauses_for_active_agent(store):
     await add_turn(store, 1, now=0)
     await add_turn(store, 2, now=1700)
@@ -126,10 +244,11 @@ async def test_empty_round_never_creates_remote_work(store):
 async def test_backlog_is_split_into_bounded_immutable_documents(store):
     for i in range(5):
         await add_turn(store, i, content="x" * 5900, force=True)
-    for _ in range(3):
+    for _ in range(5):
         await store.prepare_batches(enabled=lambda _: True, active=set(), now=100)
     jobs = await store.due_jobs(100)
-    assert len(jobs) == 3
+    # Timestamps and labels count toward the same document limit as content.
+    assert len(jobs) == 5
     assert all(
         len(json.loads(job["payload"])["items"][0]["content"]) <= 12000 for job in jobs
     )

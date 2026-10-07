@@ -10,6 +10,29 @@ OMITTED = "\n[Long content omitted]\n"
 FENCE = re.compile(r"(?ms)^\s*(`{3,}|~{3,})[^\n]*\n.*?(?:^\s*\1\s*$|\Z)")
 
 
+def unwrap_prompt(text: str, template: str) -> str:
+    """Remove only an exact application of AstrBot's configured prompt template.
+
+    Args:
+        text: Prepared user prompt, retained unchanged if it cannot be verified.
+        template: This session's configured provider prompt prefix/template.
+
+    Returns:
+        The original input if reapplying the template exactly reproduces text.
+        User-authored markup and unknown plugin wrappers are left intact.
+    """
+    if not template:
+        return text
+    parts = template.split("{{prompt}}")
+    if len(parts) == 1:
+        return text.removeprefix(template)
+    size, remainder = divmod(len(text) - sum(map(len, parts)), len(parts) - 1)
+    if size < 0 or remainder:
+        return text
+    original = text[len(parts[0]) : len(parts[0]) + size]
+    return original if template.replace("{{prompt}}", original) == text else text
+
+
 def text_parts(content: Any) -> list[str]:
     """Extract ordinary text parts, excluding temporary and recalled material.
 
@@ -71,6 +94,8 @@ def collect_material(
     final_text: str,
     turn_id: str,
     limit: int = 6000,
+    *,
+    prompt_template: str = "",
 ) -> tuple[list[tuple[str, str]], int]:
     """Keep prepared input only if it survived into the completed run context.
 
@@ -80,6 +105,7 @@ def collect_material(
         final_text: The successful final assistant answer, without reasoning.
         turn_id: Stable identifier of the originating platform event.
         limit: Maximum combined material characters for this turn.
+        prompt_template: Exact configured wrapper to exclude after visibility checks.
 
     Returns:
         Source-keyed compact material and the eligible original character count.
@@ -109,6 +135,10 @@ def collect_material(
     eligible: list[tuple[str, str]] = []
     for index, (kind, text) in enumerate(candidates):
         if text and text in visible:
+            if kind == "user":
+                text = unwrap_prompt(text, prompt_template)
+                if not text.strip():
+                    continue
             # Context blocks can reappear across turns; user utterances are occurrences.
             source = (
                 f"context:{hashlib.sha256(text.encode()).hexdigest()}"

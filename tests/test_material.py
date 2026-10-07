@@ -1,6 +1,55 @@
 """Verify the boundary between conversation material and agent internals."""
 
-from connector.material import collect_material, compact_text, text_parts
+import pytest
+
+from connector.material import collect_material, compact_text, text_parts, unwrap_prompt
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "",
+        "{{prompt}}",
+        "Follow these rules: ",
+        "<rules>Be concise.</rules>{{prompt}}<suffix>End</suffix>",
+        "First:{{prompt}}\nRepeat:{{prompt}}",
+    ],
+)
+def test_exact_configured_template_is_reversible_without_tag_specific_rules(template):
+    original = "Literal <sys_instruct>user-authored example</sys_instruct>\nUse Python."
+    prepared = (
+        template.replace("{{prompt}}", original)
+        if "{{prompt}}" in template
+        else template + original
+    )
+    assert unwrap_prompt(prepared, template) == original
+    if template and template != "{{prompt}}":
+        assert (
+            unwrap_prompt("Unknown wrapper" + prepared, template)
+            == "Unknown wrapper" + prepared
+        )
+
+
+def test_template_cleaning_requires_original_prompt_to_be_model_visible():
+    template = "Always respond politely. {{prompt}}"
+    prepared = template.replace("{{prompt}}", "I prefer Python")
+    material, raw = collect_material(
+        [("user", prepared)],
+        [{"role": "user", "content": prepared}],
+        "",
+        "t",
+        prompt_template=template,
+    )
+    assert material == [("turn:t:input:0", "[User context]\nI prefer Python")]
+    assert raw == len(material[0][1])
+    missing, _ = collect_material(
+        [("user", prepared)],
+        [{"role": "user", "content": "Old history"}],
+        "",
+        "t",
+        prompt_template=template,
+    )
+    assert missing == []
 
 
 def test_excludes_tools_reasoning_recall_and_unseen_input():

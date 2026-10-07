@@ -8,6 +8,8 @@ import weakref
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
@@ -25,6 +27,7 @@ from .connector.material import (
     collect_material,
     compact_text,
     text_parts,
+    unwrap_prompt,
 )
 from .connector.store import MemoryStore
 from .connector.worker import OutboxWorker
@@ -54,6 +57,9 @@ class TurnState:
     force: bool = False
     completed: bool = False
     cancelled: bool = False
+    user_message: object | None = None
+    source_metadata: dict[str, str] = field(default_factory=dict)
+    prompt_template: str = ""
 
 
 class HindsightConnector(Star):
@@ -163,11 +169,46 @@ class HindsightConnector(Star):
         if state is None:
             message_id = getattr(event.message_obj, "message_id", None)
             identity = str(message_id) if message_id else uuid.uuid4().hex
+            bot_config = (
+                self.context.get_config(umo=umo)
+                if hasattr(self.context, "get_config")
+                else {}
+            )
+            timezone_name = bot_config.get("timezone") or "UTC"
+            try:
+                timezone_name = ZoneInfo(str(timezone_name)).key
+            except (ValueError, ZoneInfoNotFoundError):
+                timezone_name = "UTC"
+            source_metadata = {
+                "capture_started_at": datetime.now(UTC).isoformat(),
+                "timezone": timezone_name,
+            }
+            if message_id is not None:
+                source_metadata["message_id"] = str(message_id)
+            sender = getattr(event.message_obj, "sender", None)
+            for attribute, key in (
+                ("user_id", "sender_id"),
+                ("nickname", "sender_name"),
+            ):
+                value = getattr(sender, attribute, None)
+                if value is not None:
+                    source_metadata[key] = str(value)
+            try:
+                source_metadata["user_message_at"] = datetime.fromtimestamp(
+                    float(event.message_obj.timestamp), UTC
+                ).isoformat()
+            except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+                # An unavailable platform timestamp must remain unknown.
+                pass
             state = TurnState(
                 id=hashlib.sha256(f"{umo}\0{identity}".encode()).hexdigest(),
                 umo=umo,
                 conversation_id=str(getattr(req.conversation, "cid", "") or ""),
                 candidates=[("user", req.prompt)] if req.prompt else [],
+                source_metadata=source_metadata,
+                prompt_template=str(
+                    bot_config.get("provider_settings", {}).get("prompt_prefix") or ""
+                ),
             )
             state.candidates.extend(
                 ("context", text) for text in text_parts(req.extra_user_content_parts)
@@ -175,20 +216,21 @@ class HindsightConnector(Star):
             event.set_extra(EVENT_KEY, state)
             self.active[state.id] = event
             started = time.monotonic()
+            query = unwrap_prompt(req.prompt or "", state.prompt_template)
             snapshot = {
                 "at": time.time(),
-                "query": compact_text(req.prompt or "", 160),
+                "query": compact_text(query, 160),
                 "status": "未配置服务" if not self.client else "没有查询文本",
                 "count": 0,
                 "memory": "",
                 "body": "",
             }
-            if self.client and req.prompt:
+            if self.client and query:
                 try:
                     async with asyncio.timeout(self.config["recall_timeout_seconds"]):
                         results = await self.client.recall(
                             self.store.bank_id(umo),
-                            compact_text(req.prompt, 2000),
+                            compact_text(query, 2000),
                             self.config["recall_max_tokens"],
                         )
                     blocks, seen = [], set()
@@ -295,7 +337,7 @@ class HindsightConnector(Star):
 
     @filter.on_agent_begin(priority=-1000)
     async def place_recall_last(self, event: AstrMessageEvent, run_context):
-        """Keep recall after current-turn media as well as ordinary text.
+        """Identify the new user boundary and keep recall after current media.
 
         AstrBot assembles images and audio after extra_user_content_parts. Move
         only our new block before the first model call, preserving all history.
@@ -305,12 +347,15 @@ class HindsightConnector(Star):
             run_context: Assembled context before the agent's first model call.
         """
         state = event.get_extra(EVENT_KEY)
-        if not state or not state.memory or state.cancelled:
+        if not state or state.cancelled:
             return
         for message in reversed(run_context.messages):
             if message.role != "user":
                 continue
-            if isinstance(message.content, list):
+            # Retain identity only in plugin state, never as provider-visible metadata.
+            if state.user_message is None:
+                state.user_message = message
+            if state.memory and isinstance(message.content, list):
                 for index, part in enumerate(message.content):
                     if (
                         getattr(part, "_no_save", False)
@@ -324,7 +369,7 @@ class HindsightConnector(Star):
     async def finish_turn(
         self, event: AstrMessageEvent, run_context, resp: LLMResponse
     ):
-        """Persist one completed turn, excluding tool traffic and unseen inputs.
+        """Persist an increment with its new user rounds, excluding tool traffic.
 
         Args:
             event: Current platform event.
@@ -343,11 +388,25 @@ class HindsightConnector(Star):
                 or resp.role != "assistant"
                 or resp.tools_call_name
                 or not resp.completion_text
+                or state.user_message is None
             ):
                 return
             material, original_chars = collect_material(
-                state.candidates, run_context.messages, resp.completion_text, state.id
+                state.candidates,
+                run_context.messages,
+                resp.completion_text,
+                state.id,
+                prompt_template=state.prompt_template,
             )
+            round_count = 1
+            for index, message in enumerate(run_context.messages):
+                if message is state.user_message:
+                    round_count = sum(
+                        item.role == "user" for item in run_context.messages[index:]
+                    )
+                    break
+            # If compaction replaced the original boundary, retain the one round
+            # observed at agent start. A generated summary is not a new user turn.
             await self.store.record(
                 state.umo,
                 state.id,
@@ -356,6 +415,8 @@ class HindsightConnector(Star):
                 original_chars,
                 time.time(),
                 force=state.force,
+                round_count=round_count,
+                source_metadata=state.source_metadata,
                 allowed=lambda: self.enabled(state.umo) and not state.cancelled,
             )
             state.completed = True
@@ -364,6 +425,7 @@ class HindsightConnector(Star):
         except Exception as exc:
             self.logger.warning("Hindsight capture error: %s", type(exc).__name__)
         finally:
+            state.user_message = None
             self.active.pop(state.id, None)
             self.wake.set()
 

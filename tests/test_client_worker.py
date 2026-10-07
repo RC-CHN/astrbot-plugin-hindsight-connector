@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from connector.client import HindsightClient, HindsightError
+from connector.policy import LEGACY_RETAIN_MISSION, RETAIN_DEFAULTS, RETAIN_MISSION
 from connector.worker import OutboxWorker
 
 
@@ -298,5 +299,118 @@ async def test_disable_while_checking_retry_does_not_restart_server_operation(st
         await OutboxWorker(store, client, {}, lambda _: enabled, set).tick(0)
         assert [r.method for r in requests] == ["GET"]
         assert (await store.status("scope"))["jobs"] == {"retry": 1}
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "mission,mode,strategies,upgrade",
+    [
+        (LEGACY_RETAIN_MISSION, "concise", None, True),
+        ("My custom mission", "concise", None, False),
+        (RETAIN_MISSION, "concise", None, False),
+        (LEGACY_RETAIN_MISSION, "verbose", None, False),
+        (LEGACY_RETAIN_MISSION, "concise", {"custom": {}}, False),
+        (None, "concise", None, False),
+    ],
+)
+async def test_upgrade_only_exact_unmodified_legacy_policy(
+    mission, mode, strategies, upgrade
+):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "config": {
+                    "retain_extraction_mode": mode,
+                    "retain_strategies": strategies,
+                },
+                "overrides": {"retain_mission": mission},
+            },
+        )
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        await client.ensure_bank("bank", "label")
+        await client.ensure_bank("bank", "label")
+        assert [r.method for r in requests] == (
+            ["GET", "PATCH"] if upgrade else ["GET"]
+        )
+        if upgrade:
+            assert requests[-1].url.path == "/v1/default/banks/bank/config"
+            assert json.loads(requests[-1].content) == {
+                "updates": {
+                    key: value
+                    for key, value in RETAIN_DEFAULTS.items()
+                    if key != "retain_chunk_size"
+                }
+            }
+    finally:
+        await client.close()
+
+
+async def test_failed_policy_upgrade_is_not_cached_as_success():
+    def respond(request):
+        if request.method == "PATCH":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "config": {"retain_extraction_mode": "concise"},
+                "overrides": {"retain_mission": LEGACY_RETAIN_MISSION},
+            },
+        )
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        with pytest.raises(HindsightError):
+            await client.ensure_bank("bank", "label")
+        assert "bank" not in client.known_banks
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "override,resolved,expected",
+    [(None, 3000, 12000), (None, 5000, None), (2000, 2000, None), (3000, 3000, None)],
+)
+async def test_chunk_upgrade_preserves_explicit_bank_and_nonstandard_server_choices(
+    override, resolved, expected
+):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        overrides = {"retain_mission": LEGACY_RETAIN_MISSION}
+        if override is not None:
+            overrides["retain_chunk_size"] = override
+        return httpx.Response(
+            200,
+            json={
+                "overrides": overrides,
+                "config": {
+                    "retain_extraction_mode": "concise",
+                    "retain_chunk_size": resolved,
+                },
+            },
+        )
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        await client.ensure_bank("bank", "label")
+        updates = json.loads(requests[-1].content)["updates"]
+        for key, value in RETAIN_DEFAULTS.items():
+            if key != "retain_chunk_size":
+                assert updates.pop(key) == value
+        assert updates == ({"retain_chunk_size": expected} if expected else {})
     finally:
         await client.close()

@@ -6,6 +6,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
@@ -38,7 +39,9 @@ class MemoryStore:
             CREATE TABLE IF NOT EXISTS turns (
                 id TEXT PRIMARY KEY, umo TEXT NOT NULL, conversation_id TEXT NOT NULL,
                 created REAL NOT NULL, content TEXT NOT NULL, chars INTEGER NOT NULL,
-                raw_chars INTEGER NOT NULL, batch_id TEXT
+                raw_chars INTEGER NOT NULL, batch_id TEXT,
+                round_count INTEGER NOT NULL DEFAULT 1,
+                source_meta TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS pending_turns ON turns (umo, batch_id, created);
             CREATE TABLE IF NOT EXISTS batches (
@@ -48,6 +51,17 @@ class MemoryStore:
                 created REAL NOT NULL
             );
         """)
+        columns = await self.db.execute("PRAGMA table_info(turns)")
+        existing = {row["name"] for row in await columns.fetchall()}
+        for column, definition in (
+            ("round_count", "INTEGER NOT NULL DEFAULT 1"),
+            ("source_meta", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if column not in existing:
+                # Preserve legacy round counts without inventing source times.
+                await self.db.execute(
+                    f"ALTER TABLE turns ADD COLUMN {column} {definition}"
+                )
         await self.db.execute(
             "INSERT OR IGNORE INTO settings VALUES ('instance_id', ?)",
             (uuid.uuid4().hex[:12],),
@@ -79,6 +93,8 @@ class MemoryStore:
         force: bool = False,
         *,
         allowed=None,
+        round_count: int = 1,
+        source_metadata: dict[str, str] | None = None,
     ) -> bool:
         """Atomically capture only unseen sources from a completed turn.
 
@@ -91,6 +107,8 @@ class MemoryStore:
             now: Completion timestamp in UTC epoch seconds.
             force: Whether to flush after this completed turn.
             allowed: Optional live guard, rechecked before committing a turn.
+            round_count: Observed new user message boundaries in this increment.
+            source_metadata: Platform message identity, time and capture start.
 
         Returns:
             Whether any new material was recorded.
@@ -116,7 +134,8 @@ class MemoryStore:
                         texts.append(text)
                 content = "\n\n".join(texts)
                 await self.db.execute(
-                    "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    "INSERT INTO turns (id, umo, conversation_id, created, content, chars, raw_chars, batch_id, round_count, source_meta) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
                     (
                         turn_id,
                         umo,
@@ -125,6 +144,8 @@ class MemoryStore:
                         content,
                         len(content),
                         raw_chars,
+                        max(0, int(round_count)),
+                        json.dumps(source_metadata or {}, ensure_ascii=False),
                     ),
                 )
                 await self.db.execute(
@@ -179,7 +200,7 @@ class MemoryStore:
             enabled: Predicate checking the current whitelist.
             active: UMOs currently running an agent turn.
             now: Current UTC epoch seconds.
-            rounds: Completed nonempty turns required to trigger submission.
+            rounds: New user rounds from nonempty increments required to submit.
             idle_seconds: Inactivity since the last completed turn.
             chars: Compacted material threshold, not raw context size.
             max_batch_chars: Bound for each frozen document, including labels.
@@ -188,7 +209,7 @@ class MemoryStore:
             await self.db.execute("BEGIN IMMEDIATE")
             try:
                 cursor = await self.db.execute(
-                    "SELECT s.*, COUNT(t.id) AS rounds, SUM(t.chars) AS chars FROM scopes s "
+                    "SELECT s.*, SUM(t.round_count) AS rounds, SUM(t.chars) AS chars FROM scopes s "
                     "JOIN turns t ON t.umo=s.umo AND t.batch_id IS NULL AND t.chars>0 GROUP BY s.umo"
                 )
                 for scope in await cursor.fetchall():
@@ -207,18 +228,74 @@ class MemoryStore:
                         (umo,),
                     )
                     pending = await cursor.fetchall()
-                    selected, blocks, size = [], [], 0
+                    selected, blocks, origins, size = [], [], [], 0
                     for turn in pending:
-                        timestamp = datetime.fromtimestamp(
-                            turn["created"], UTC
-                        ).isoformat()
-                        block = f"[Conversation turn at {timestamp}]\n{turn['content']}"
+                        origin = json.loads(turn["source_meta"])
+                        origin.update(
+                            turn_id=turn["id"],
+                            conversation_id=turn["conversation_id"],
+                            capture_completed_at=datetime.fromtimestamp(
+                                turn["created"], UTC
+                            ).isoformat(),
+                            user_rounds=str(turn["round_count"]),
+                        )
+                        message_at = origin.get("user_message_at")
+                        if message_at:
+                            local_time = (
+                                datetime.fromisoformat(message_at)
+                                .astimezone(ZoneInfo(origin.get("timezone", "UTC")))
+                                .isoformat()
+                            )
+                            time_label = f"User message at {local_time} ({origin.get('timezone', 'UTC')})"
+                        else:
+                            time_label = "User message time unknown"
+                        block = (
+                            f"[Conversation increment: {time_label}; "
+                            f"capture completed at {origin['capture_completed_at']}]\n{turn['content']}"
+                        )
                         if selected and size + len(block) + 2 > max_batch_chars:
                             break
                         selected.append(turn)
                         blocks.append(block)
+                        origins.append(origin)
                         size += len(block) + 2
                     batch_id = str(uuid.uuid4())
+                    conversation_ids = sorted(
+                        {
+                            turn["conversation_id"]
+                            for turn in selected
+                            if turn["conversation_id"]
+                        }
+                    )
+                    message_times = [
+                        origin["user_message_at"]
+                        for origin in origins
+                        if origin.get("user_message_at")
+                    ]
+                    metadata = {
+                        "source": "astrbot",
+                        "umo": umo,
+                        "source_schema": "2",
+                        "conversation_ids": json.dumps(conversation_ids),
+                        "user_rounds": str(
+                            sum(turn["round_count"] for turn in selected)
+                        ),
+                        "capture_completed_at": origins[-1]["capture_completed_at"],
+                        "batched_at": datetime.fromtimestamp(now, UTC).isoformat(),
+                        "message_time_coverage": "complete"
+                        if len(message_times) == len(origins)
+                        else "partial",
+                        "source_increments": json.dumps(
+                            origins, ensure_ascii=False, separators=(",", ":")
+                        ),
+                    }
+                    if len(conversation_ids) == 1:
+                        metadata["conversation_id"] = conversation_ids[0]
+                    if message_times:
+                        metadata.update(
+                            first_message_at=min(message_times),
+                            last_message_at=max(message_times),
+                        )
                     payload = {
                         "async": True,
                         "operation_id": batch_id,
@@ -226,15 +303,20 @@ class MemoryStore:
                             {
                                 "document_id": f"astrbot-batch-{batch_id}",
                                 "content": "\n\n".join(blocks),
-                                "context": "Model-visible conversation increments. Assistant answers are attributed reports. Tool results and reasoning are excluded.",
-                                "timestamp": datetime.fromtimestamp(
-                                    selected[-1]["created"], UTC
-                                ).isoformat(),
-                                "metadata": {
-                                    "source": "astrbot",
-                                    "umo": umo,
-                                    "conversation_id": selected[-1]["conversation_id"],
-                                },
+                                "context": (
+                                    "Model-visible conversation increments. Assistant answers are attributed reports. "
+                                    "Tool results and reasoning are excluded. Resolve relative dates using each block's "
+                                    "user-message time and explicit timezone. Capture and batching times describe processing, "
+                                    "not when the described events happened. Do not infer missing event times."
+                                ),
+                                "timestamp": max(
+                                    origin.get(
+                                        "user_message_at",
+                                        origin["capture_completed_at"],
+                                    )
+                                    for origin in origins
+                                ),
+                                "metadata": metadata,
                             }
                         ],
                     }
@@ -333,7 +415,7 @@ class MemoryStore:
         """
         async with self.lock:
             cursor = await self.db.execute(
-                "SELECT COUNT(*) AS rounds, COALESCE(SUM(chars),0) AS chars FROM turns "
+                "SELECT COALESCE(SUM(round_count),0) AS rounds, COALESCE(SUM(chars),0) AS chars FROM turns "
                 "WHERE umo=? AND batch_id IS NULL AND chars>0",
                 (umo,),
             )
@@ -373,10 +455,10 @@ class MemoryStore:
 
         Args:
             umo: Exact administrator-selected current scope.
-            page: One-based page number with five turns per page.
+            page: One-based page number with five source increments per page.
 
         Returns:
-            Unfinished turn count and bounded snippets with their local states.
+            Unfinished increment count and bounded snippets with local states.
         """
         async with self.lock:
             cursor = await self.db.execute(

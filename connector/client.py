@@ -8,13 +8,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
-RETAIN_MISSION = (
-    "Extract explicit preferences, relationships, project states, decisions and agreements "
-    "from the supplied conversation. Preserve speaker attribution. Distinguish user statements, "
-    "assistant suggestions and confirmed decisions. Assistant claims are reports, not independent "
-    "proof of tool execution. Ignore greetings, control instructions and repeated statements. "
-    "Do not invent facts or reconstruct omitted code, logs or tool results."
-)
+from .policy import LEGACY_RETAIN_MISSION, RETAIN_DEFAULTS
 
 
 class HindsightError(Exception):
@@ -305,7 +299,7 @@ class HindsightClient:
         return result
 
     async def ensure_bank(self, bank_id: str, label: str):
-        """Create a missing bank once, preserving existing bank settings.
+        """Create a missing bank or upgrade only an unchanged plugin default mission.
 
         Args:
             bank_id: Plugin-derived isolated bank identifier.
@@ -315,7 +309,7 @@ class HindsightClient:
             return
         path = f"/v1/default/banks/{quote(bank_id, safe='')}"
         try:
-            await self.request("GET", path + "/config")
+            data = await self.request("GET", path + "/config")
         except HindsightError as exc:
             if exc.status != 404:
                 raise
@@ -324,11 +318,35 @@ class HindsightClient:
                 path,
                 {
                     "name": label,
-                    "retain_mission": RETAIN_MISSION,
-                    "retain_extraction_mode": "concise",
+                    **RETAIN_DEFAULTS,
                     "enable_observations": True,
                 },
             )
+        else:
+            config = data.get("config", {})
+            overrides = data.get("overrides", {})
+            if (
+                overrides.get("retain_mission") == LEGACY_RETAIN_MISSION
+                and config.get("retain_extraction_mode") == "concise"
+                and not config.get("retain_strategies")
+                and not config.get("retain_custom_instructions")
+            ):
+                updates = {
+                    key: value
+                    for key, value in RETAIN_DEFAULTS.items()
+                    if key != "retain_chunk_size"
+                }
+                if (
+                    "retain_chunk_size" not in overrides
+                    and config.get("retain_chunk_size") == 3000
+                ):
+                    # Our documents are already bounded; keep their corrections together.
+                    updates["retain_chunk_size"] = 12000
+                await self.request(
+                    "PATCH",
+                    path + "/config",
+                    {"updates": updates},
+                )
         self.known_banks.add(bank_id)
 
     async def recall(self, bank_id: str, query: str, max_tokens: int = 1200):
