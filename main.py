@@ -167,6 +167,13 @@ class HindsightConnector(Star):
         if not self.enabled(umo) or not self.store or event.get_extra(SKIP_KEY):
             return
         state = event.get_extra(EVENT_KEY)
+        if (
+            state is not None
+            and not state.completed
+            and self.active.get(state.id) is not event
+        ):
+            # A reloaded plugin must not resume collection from an older instance.
+            state.cancelled = True
         if state is None:
             message_id = getattr(event.message_obj, "message_id", None)
             identity = str(message_id) if message_id else uuid.uuid4().hex
@@ -388,7 +395,7 @@ class HindsightConnector(Star):
             resp: Final response; failures and tool-call responses are ignored.
         """
         state = event.get_extra(EVENT_KEY)
-        if state is None:
+        if state is None or self.active.get(state.id) is not event:
             return
         try:
             if (
@@ -891,6 +898,10 @@ class HindsightConnector(Star):
 
     async def terminate(self):
         """Stop background work while retaining unsent increments on disk."""
+        for event in list(self.active.values()):
+            if state := event.get_extra(EVENT_KEY):
+                state.cancelled = True
+        self.active.clear()
         if self.task:
             self.task.cancel()
             with suppress(asyncio.CancelledError):

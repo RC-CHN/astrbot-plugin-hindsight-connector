@@ -170,7 +170,9 @@ def collect_material(
         eligible.append(
             (
                 f"turn:{turn_id}:answer",
-                "[Assistant final answer; speaker=assistant]\n",
+                "[Assistant final answer; speaker="
+                + speaker_label(source_metadata or {}, assistant=True)
+                + "; the bot's own report]\n",
                 final_text,
             )
         )

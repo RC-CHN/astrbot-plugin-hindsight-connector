@@ -13,6 +13,8 @@ from .policy import (
     RETAIN_DEFAULTS,
     RETAIN_MISSION,
     V023_RETAIN_INSTRUCTIONS,
+    V024_OBSERVATIONS_MISSION,
+    V024_RETAIN_INSTRUCTIONS,
 )
 
 
@@ -339,7 +341,7 @@ class HindsightClient:
                 overrides.get("retain_mission") == RETAIN_MISSION
                 and config.get("retain_extraction_mode") == "custom"
                 and overrides.get("retain_custom_instructions")
-                == V023_RETAIN_INSTRUCTIONS
+                in (V023_RETAIN_INSTRUCTIONS, V024_RETAIN_INSTRUCTIONS)
             )
             if (legacy or previous) and not config.get("retain_strategies"):
                 updates = {
@@ -347,7 +349,9 @@ class HindsightClient:
                     for key, value in RETAIN_DEFAULTS.items()
                     if key != "retain_chunk_size"
                 }
-                if config.get("observations_mission"):
+                if config.get("consolidation_strategies") or config.get(
+                    "observations_mission"
+                ) not in (None, "", V024_OBSERVATIONS_MISSION):
                     # A human-authored consolidation policy remains authoritative.
                     updates.pop("observations_mission")
                 if (

@@ -101,7 +101,7 @@ async def test_retain_idempotency_and_recall_against_live_service(store):
             "GET", f"/v1/default/banks/{bank}/documents/{document_id}"
         )
         meta = document["document_metadata"]
-        assert meta["source_schema"] == "3"
+        assert meta["source_schema"] == "4"
         assert meta["message_time_coverage"] == "complete"
         origin = json.loads(meta["source_increments"])[0]
         assert origin["message_id"] == "fictional-message"
@@ -495,6 +495,158 @@ async def test_live_astrbot_nickname_only_history_and_quote_are_not_the_current_
             )
             assert not any(claim in text for claim in unattributed), fact
         assert (await client.stats(bank))["total_nodes"] == 0
+    finally:
+        try:
+            if created:
+                await client.request("DELETE", f"/v1/default/banks/{bank}")
+        finally:
+            await client.close()
+
+
+@pytest.mark.astrbot
+async def test_live_assistant_self_reports_and_cross_batch_task_completion(
+    store, adapter, astrbot_group_request
+):
+    from types import SimpleNamespace
+
+    from astrbot.core.agent.message import Message
+
+    url, key = (
+        os.environ.get("HINDSIGHT_TEST_URL"),
+        os.environ.get("HINDSIGHT_TEST_KEY"),
+    )
+    if not url or not key:
+        pytest.skip(
+            "Set HINDSIGHT_TEST_URL and HINDSIGHT_TEST_KEY for live integration"
+        )
+    scope = "demo:GroupMessage:" + uuid.uuid4().hex
+    bank = store.bank_id(scope)
+    client = HindsightClient(url, key)
+    worker = OutboxWorker(store, client, {}, lambda umo: umo == scope, set)
+    plugin = adapter.HindsightConnector(SimpleNamespace(), {"umo_whitelist": [scope]})
+    plugin.store = store
+    bot_id = "participant:demo:fictional-assistant"
+    human_id = "participant:demo:101"
+    created = False
+
+    async def capture(index, prompt, answer):
+        event, req = await astrbot_group_request(scope, "101", "小林", prompt)
+        event.message_obj.timestamp = 1791252000 + index * 86400
+        await plugin.prepare_request(event, req)
+        run = SimpleNamespace(
+            messages=[
+                Message(
+                    role="user",
+                    content=[
+                        adapter.TextPart(text=req.prompt),
+                        *req.extra_user_content_parts,
+                    ],
+                )
+            ]
+        )
+        await plugin.place_recall_last(event, run)
+        await plugin.remember_current_context(event)
+        run.messages.append(Message(role="assistant", content=answer))
+        await plugin.finish_turn(
+            event, run, adapter.LLMResponse(role="assistant", completion_text=answer)
+        )
+        async with asyncio.timeout(240):
+            while True:
+                await worker.tick()
+                states = (await store.status(scope))["jobs"]
+                assert not states.get("failed") and not states.get("blocked")
+                ops = (
+                    await client.request("GET", f"/v1/default/banks/{bank}/operations")
+                )["operations"]
+                assert not any(op["status"] == "failed" for op in ops)
+                if (
+                    not any(states.get(s) for s in ("queued", "submitted", "retry"))
+                    and ops
+                    and all(op["status"] == "completed" for op in ops)
+                ):
+                    break
+                await asyncio.sleep(3)
+        return (
+            await client.request(
+                "GET",
+                f"/v1/default/banks/{bank}/memories/list",
+                params={"limit": 100, "state": "valid"},
+            )
+        )["items"]
+
+    try:
+        await client.ensure_bank(
+            bank, "Temporary assistant identity and completion test"
+        )
+        created = True
+        first = await capture(
+            0,
+            "记住星桥项目的两个待办：接口迁移由你负责，目前尚未完成；部署验收由我负责，也还没开始。",
+            "星桥项目的接口迁移还未完成，我会继续处理。部署验收仍需你来做。",
+        )
+        prior_observations = [
+            item
+            for item in first
+            if item["fact_type"] == "observation" and "迁移" in item["text"]
+        ]
+        assert prior_observations, first
+        prior_sources = {
+            source
+            for item in prior_observations
+            for source in item["source_memory_ids"]
+        }
+        assert prior_sources
+        after = await capture(
+            1,
+            "星桥项目的接口迁移进展如何？部署验收我还没开始。",
+            "我已经完成星桥项目的接口迁移，并运行了迁移回归检查。部署验收仍等你处理。",
+        )
+        reports = [
+            item
+            for item in after
+            if item["fact_type"] == "experience"
+            and "迁移" in item["text"]
+            and "完成" in item["text"]
+            and bot_id in item["text"]
+        ]
+        assert reports, after
+        assert any(
+            any(
+                word in item["text"].lower()
+                for word in ("报告", "表示", "称", "自述", "reported", "stated")
+            )
+            for item in reports
+        ), reports
+        new_ids = {item["id"] for item in after} - {item["id"] for item in first}
+        report_ids = {item["id"] for item in reports} & new_ids
+        assert report_ids
+        observations = [item for item in after if item["fact_type"] == "observation"]
+        updated = [
+            item
+            for item in observations
+            if "迁移" in item["text"]
+            and bot_id in item["text"]
+            and set(item["source_memory_ids"]) & report_ids
+            and set(item["source_memory_ids"]) & prior_sources
+        ]
+        assert updated, observations
+        assert any(
+            any(word in item["text"] for word in ("已完成", "完成了", "已经完成"))
+            for item in updated
+        ), updated
+        assert any(
+            human_id in item["text"]
+            and "验收" in item["text"]
+            and any(word in item["text"] for word in ("未", "待", "尚未", "没有"))
+            for item in observations
+        ), observations
+        recalled = await client.recall(
+            bank, "星桥项目的接口迁移已经完成了吗，还有什么待办？", 1200
+        )
+        assert any(
+            bot_id in item["text"] and "迁移" in item["text"] and "完成" in item["text"]
+            for item in recalled
+        ), recalled
     finally:
         try:
             if created:

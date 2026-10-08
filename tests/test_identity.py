@@ -1,5 +1,6 @@
 """Participant identity remains stable across nicknames and separate across accounts."""
 
+import json
 from types import SimpleNamespace
 
 from connector.identity import source_identity, speaker_label
@@ -31,6 +32,29 @@ def test_unknown_identity_is_not_inferred_from_nickname_or_group_scope():
     assert "participant_id" not in source and "sender_id" not in source
     assert '"id":"unknown"' in speaker_label(source)
     assert source_identity("unknown", message)["chat_type"] == "unknown"
+    assert "assistant_participant_id" not in source
+    assert json.loads(speaker_label(source, assistant=True)) == {
+        "role": "assistant",
+        "id": "unknown",
+    }
+
+
+def test_assistant_identity_uses_self_id_and_stays_separate_from_the_human():
+    message = SimpleNamespace(
+        self_id="bot:789", sender=SimpleNamespace(user_id="101", nickname="Sam")
+    )
+    source = source_identity("demo:FriendMessage:101", message)
+    assert source["assistant_id"] == "bot:789"
+    assert source["assistant_participant_id"] == "participant:demo:bot%3A789"
+    assert source["participant_id"] == "participant:demo:101"
+    assert json.loads(speaker_label(source, assistant=True)) == {
+        "role": "assistant",
+        "id": "participant:demo:bot%3A789",
+    }
+    message.self_id = ""
+    missing = source_identity("demo:FriendMessage:101", message)
+    assert "assistant_participant_id" not in missing
+    assert json.loads(speaker_label(missing, assistant=True))["id"] == "unknown"
 
 
 def test_labels_quote_untrusted_names_and_escape_id_segments_without_collisions():
@@ -46,7 +70,9 @@ def test_labels_quote_untrusted_names_and_escape_id_segments_without_collisions(
 def test_only_current_input_uses_event_author_and_label_survives_compaction():
     source = source_identity(
         "demo:GroupMessage:room",
-        SimpleNamespace(sender=SimpleNamespace(user_id="101", nickname="Sam")),
+        SimpleNamespace(
+            self_id="789", sender=SimpleNamespace(user_id="101", nickname="Sam")
+        ),
     )
     prompt = "I prefer water.\n" + "long input\n" * 1000
     context = '[Quoted message; speaker={"id":"participant:demo:202","nickname":"Sam"}]\nI prefer tea.'
@@ -73,6 +99,8 @@ def test_only_current_input_uses_event_author_and_label_survives_compaction():
         "[Additional model-visible context; preserve its own speakers]"
     )
     assert "participant:demo:101" not in texts[1] and "participant:demo:202" in texts[1]
-    assert texts[2].startswith("[Assistant final answer; speaker=assistant]")
+    assert texts[2].startswith(
+        '[Assistant final answer; speaker={"role":"assistant","id":"participant:demo:789"}'
+    )
     assert "participant:demo:101" not in texts[2]
     assert sum(map(len, texts)) <= 6000 and repr(messages) == before

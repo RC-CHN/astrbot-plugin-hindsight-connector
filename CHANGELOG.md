@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.5
+
+- Attribute the bot's own final answers to AstrBot self_id, separately from human participants, in retained material and metadata.
+- Clarify assistant-reported work and chronological task completion in extraction and observation rules without changing chat prompts or recall injection.
+- Upgrade exact v0.2.4 defaults while preserving custom observation and consolidation strategies.
+- Add live cross-batch pending/completed task coverage and document automatic processing versus manual maintenance.
+- Cancel unfinished collection across plugin reloads so an earlier instance's late callbacks cannot repopulate cleared state.
+
 ## v0.2.4
 
 - Preserve platform-scoped participant IDs in group and private memory material, distinguishing current input, quoted/context authors and assistant answers.

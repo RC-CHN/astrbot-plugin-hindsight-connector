@@ -911,6 +911,18 @@ async def test_astrbot_generated_group_history_and_quotes_do_not_gain_hidden_acc
         "items"
     ][0]
     assert "participant:demo:202" in item["content"]
+    assert json.loads(item["metadata"]["assistant_participant_ids"]) == [
+        "participant:demo:fictional-assistant"
+    ]
+    assert (
+        '"role":"assistant","id":"participant:demo:fictional-assistant"'
+        in item["content"]
+    )
+    assert "the bot's own statements" in item["context"]
+    assert req.system_prompt == "Stable system prompt" and req.prompt == "I prefer tea."
+    assert all(
+        "fictional-assistant" not in part.text for part in req.extra_user_content_parts
+    )
     assert (
         "participant:demo:303" not in item["content"]
         and "participant:demo:404" not in item["content"]
@@ -919,3 +931,30 @@ async def test_astrbot_generated_group_history_and_quotes_do_not_gain_hidden_acc
         "[Additional model-visible context; preserve its own speakers]"
     )[1:]:
         assert "participant:demo:202" not in part
+
+
+async def test_reload_does_not_capture_a_previous_instances_inflight_turn(
+    adapter, plugin
+):
+    from astrbot.core.agent.message import Message
+
+    event = Event()
+    req = adapter.ProviderRequest(prompt="Old request before reload")
+    await plugin.prepare_request(event, req)
+    run = SimpleNamespace(messages=[Message(role="user", content=req.prompt)])
+    await plugin.place_recall_last(event, run)
+    state = event.get_extra(adapter.EVENT_KEY)
+    answer = "Old task's late answer"
+    run.messages.append(Message(role="assistant", content=answer))
+    fresh = adapter.HindsightConnector(
+        SimpleNamespace(), Config(umo_whitelist=["allowed"])
+    )
+    fresh.store = plugin.store
+    await fresh.finish_turn(
+        event, run, adapter.LLMResponse(role="assistant", completion_text=answer)
+    )
+    assert (await plugin.store.status("allowed"))["rounds"] == 0
+    await fresh.prepare_request(event, adapter.ProviderRequest(prompt="Same old event"))
+    assert state.cancelled and not fresh.active
+    await plugin.terminate()
+    assert state.cancelled and not plugin.active

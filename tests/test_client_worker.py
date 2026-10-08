@@ -425,10 +425,21 @@ async def test_chunk_upgrade_preserves_explicit_bank_and_nonstandard_server_choi
         (False, False, True),
     ],
 )
-async def test_v023_policy_upgrade_preserves_human_customizations(
-    custom_extraction, custom_observations, strategies
+@pytest.mark.parametrize("version", ["0.2.3", "0.2.4"])
+@pytest.mark.parametrize("custom_consolidation", [False, True])
+async def test_prior_policy_upgrade_preserves_human_customizations(
+    custom_extraction, custom_observations, strategies, version, custom_consolidation
 ):
-    from connector.policy import V023_RETAIN_INSTRUCTIONS
+    from connector.policy import (
+        V023_RETAIN_INSTRUCTIONS,
+        V024_OBSERVATIONS_MISSION,
+        V024_RETAIN_INSTRUCTIONS,
+    )
+
+    prior_instructions = (
+        V023_RETAIN_INSTRUCTIONS if version == "0.2.3" else V024_RETAIN_INSTRUCTIONS
+    )
+    prior_observations = None if version == "0.2.3" else V024_OBSERVATIONS_MISSION
 
     calls = []
 
@@ -441,7 +452,7 @@ async def test_v023_policy_upgrade_preserves_human_customizations(
                     "retain_mission": RETAIN_MISSION,
                     "retain_custom_instructions": "Human custom rule"
                     if custom_extraction
-                    else V023_RETAIN_INSTRUCTIONS,
+                    else prior_instructions,
                     "retain_chunk_size": 9000,
                 },
                 "config": {
@@ -449,6 +460,11 @@ async def test_v023_policy_upgrade_preserves_human_customizations(
                     "retain_strategies": {"custom": {}} if strategies else None,
                     "observations_mission": "Custom synthesis"
                     if custom_observations
+                    else prior_observations,
+                    "consolidation_strategies": [
+                        {"observations_mission": "Human strategy"}
+                    ]
+                    if custom_consolidation
                     else None,
                 },
             },
@@ -468,6 +484,8 @@ async def test_v023_policy_upgrade_preserves_human_customizations(
                 == RETAIN_DEFAULTS["retain_custom_instructions"]
             )
             assert "retain_chunk_size" not in updates
-            assert ("observations_mission" in updates) is not custom_observations
+            assert ("observations_mission" in updates) is not (
+                custom_observations or custom_consolidation
+            )
     finally:
         await client.close()

@@ -281,7 +281,7 @@ class MemoryStore:
                     metadata = {
                         "source": "astrbot",
                         "umo": umo,
-                        "source_schema": "3",
+                        "source_schema": "4",
                         "chat_type": origins[0]["chat_type"],
                         "participant_ids": json.dumps(
                             sorted(
@@ -289,6 +289,15 @@ class MemoryStore:
                                     origin["participant_id"]
                                     for origin in origins
                                     if origin.get("participant_id")
+                                }
+                            )
+                        ),
+                        "assistant_participant_ids": json.dumps(
+                            sorted(
+                                {
+                                    origin["assistant_participant_id"]
+                                    for origin in origins
+                                    if origin.get("assistant_participant_id")
                                 }
                             )
                         ),
@@ -321,6 +330,8 @@ class MemoryStore:
                                 "content": "\n\n".join(blocks),
                                 "context": (
                                     "Model-visible conversation increments. Assistant answers are attributed reports. "
+                                    "Assistant final answer blocks are the bot's own statements: I/me in those blocks "
+                                    "refers to their labeled assistant account, never the triggering human. "
                                     "Tool results and reasoning are excluded. Resolve relative dates using each block's "
                                     "user-message time and explicit timezone. Capture and batching times describe processing, "
                                     "not when the described events happened. Do not infer missing event times."
