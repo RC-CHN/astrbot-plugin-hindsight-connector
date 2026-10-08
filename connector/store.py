@@ -30,6 +30,13 @@ class MemoryStore:
         await self.db.executescript("""
             PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS summary_scopes (
+                origin TEXT NOT NULL, umo TEXT NOT NULL, PRIMARY KEY (origin, umo)
+            );
+            CREATE TABLE IF NOT EXISTS summary_rebuilds (
+                origin TEXT NOT NULL, umo TEXT NOT NULL, previous_operation TEXT,
+                PRIMARY KEY (origin, umo)
+            );
             CREATE TABLE IF NOT EXISTS scopes (
                 umo TEXT PRIMARY KEY, last_activity REAL NOT NULL, force_flush INTEGER NOT NULL DEFAULT 0
             );

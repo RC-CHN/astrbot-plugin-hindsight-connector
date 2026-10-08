@@ -120,7 +120,12 @@ def render_card(card: Card, path: Path, get_font):
     subtitle = wrap_text(card.subtitle, small_font, inner, 2) if card.subtitle else []
     sections = []
     for section in card.sections[:8]:
-        body = wrap_text(section.get("text", ""), body_font, inner - 48, 8)
+        body = wrap_text(
+            section.get("text", ""),
+            body_font,
+            inner - 48,
+            min(14, max(1, int(section.get("max_lines", 8)))),
+        )
         meta = (
             wrap_text(section.get("meta", ""), small_font, inner - 48, 2)
             if section.get("meta")

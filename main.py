@@ -31,6 +31,7 @@ from .connector.material import (
     unwrap_prompt,
 )
 from .connector.store import MemoryStore
+from .connector.summary import SummaryManager, summary_excerpt, summary_settings
 from .connector.worker import OutboxWorker
 
 EVENT_KEY = "astrbot_hindsight_turn"
@@ -73,6 +74,8 @@ class HindsightConnector(Star):
         self.client = None
         self.worker = None
         self.task = None
+        self.summary_task = None
+        self.summaries = None
         self.wake = asyncio.Event()
         self.active = weakref.WeakValueDictionary()
         self.recalls = OrderedDict()
@@ -115,7 +118,67 @@ class HindsightConnector(Star):
         self.worker = OutboxWorker(
             self.store, self.client, self.config, self.enabled, self.active_umos
         )
+        self.summaries = SummaryManager(
+            self.store, self.client, self.config, self.enabled
+        )
         self.task = asyncio.create_task(self._work(), name="hindsight-outbox")
+        self.summary_task = asyncio.create_task(
+            self._summary_work(), name="hindsight-summaries"
+        )
+
+    async def _summary_work(self):
+        """Keep server schedules in sync independently of the retain outbox."""
+        while True:
+            try:
+                await self.summaries.tick()
+            except Exception as exc:
+                self.logger.warning(
+                    "Hindsight summary sync error: %s", type(exc).__name__
+                )
+            await asyncio.sleep(60)
+
+    async def _recall_material(self, umo: str, query: str):
+        """Read facts and a saved summary concurrently, failing independently."""
+
+        async def bounded(coro):
+            try:
+                async with asyncio.timeout(self.config["recall_timeout_seconds"]):
+                    return await coro
+            except (
+                HindsightError,
+                TimeoutError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                return exc
+
+        calls = [
+            bounded(
+                self.client.recall(
+                    self.store.bank_id(umo), query, self.config["recall_max_tokens"]
+                )
+            )
+        ]
+        if self.summaries and self.summaries.wanted(umo):
+            calls.append(bounded(self.summaries.read(umo)))
+        values = await asyncio.gather(*calls)
+        facts = values[0]
+        model = values[1] if len(values) > 1 else None
+        if isinstance(model, Exception):
+            model = None
+        if (
+            model
+            and model.get("source_query")
+            != summary_settings(self.config)["source_query"]
+        ):
+            model = None
+        excerpt = summary_excerpt(model)
+        if isinstance(facts, Exception):
+            if not excerpt:
+                raise facts
+            facts = []
+        return facts, excerpt
 
     def enabled(self, umo: str) -> bool:
         """Check exact final UMO membership, without platform-wide wildcards.
@@ -236,12 +299,7 @@ class HindsightConnector(Star):
             }
             if self.client and query:
                 try:
-                    async with asyncio.timeout(self.config["recall_timeout_seconds"]):
-                        results = await self.client.recall(
-                            self.store.bank_id(umo),
-                            query,
-                            self.config["recall_max_tokens"],
-                        )
+                    results, summary = await self._recall_material(umo, query)
                     blocks, seen = [], set()
                     for result in results:
                         text = result.get("text", "")
@@ -255,8 +313,12 @@ class HindsightConnector(Star):
                         blocks.append(text)
                         if len(blocks) >= self.config["recall_top_k"]:
                             break
-                    if blocks:
-                        body = compact_text("\n\n".join(blocks), 4800)
+                    if blocks or summary:
+                        facts = compact_text(
+                            "\n\n".join(blocks),
+                            4800 - len(summary) - (2 if summary else 0),
+                        )
+                        body = "\n\n".join(part for part in (facts, summary) if part)
                         attribution = ""
                         if source_metadata["chat_type"] == "group":
                             attribution = (
@@ -278,7 +340,8 @@ class HindsightConnector(Star):
                         status="已注入" if state.memory else "未命中",
                         count=len(blocks),
                         memory=state.memory,
-                        body=body if blocks else "",
+                        body=body if blocks or summary else "",
+                        summary=bool(summary),
                     )
                 except (
                     HindsightError,
@@ -616,11 +679,143 @@ class HindsightConnector(Star):
                 remote = f"待整合 {data.get('pending_consolidation', 0)} 条 · 整合失败 {data.get('failed_consolidation', 0)} 条\n最近写入：{display_time(data.get('last_memory_write_at'))}\nAPI 连通不代表提取或模型链路全部可用。"
         card.sections.insert(0, connection)
         card.sections.append({"title": "Hindsight", "text": remote})
+        card.sections.append(await self._summary_status(umo, fresh=force_check))
         card.footer = (
             "只读检查 API、鉴权与统计读取，不调用 LLM、embedding 或 rerank。\n/hmem check --text 获取可复制的诊断结果。"
             if force_check
             else "/hmem check 立即检查连接 · /hmem help 查看指令\n检查结果缓存 30 秒；末尾加 --text 可复制文字。"
         )
+        return card
+
+    async def _summary_status(self, umo: str, *, fresh: bool = False) -> dict:
+        """Show saved summary freshness and sanitized failure state without writes."""
+        section = {
+            "title": "定期总结",
+            "tag": "未开启",
+            "text": "可在插件配置开启；提示词和刷新间隔可编辑。",
+        }
+        if not self.config.get("summary_enabled", False):
+            if self.summaries and umo in await self.summaries.registered():
+                section.update(
+                    tag="等待暂停同步",
+                    text="功能已关闭，后台正在停止该会话的远端自动刷新。",
+                )
+            return section
+        if not self.enabled(umo):
+            section.update(tag="已停用", text="当前会话不读取总结。")
+            if self.summaries and umo in await self.summaries.registered():
+                section.update(
+                    tag="等待暂停同步",
+                    text="已停止本地使用；远端刷新尚待同步关闭，请检查连接。",
+                )
+            return section
+        if not self.client:
+            section.update(tag="服务未配置", text="填写 API 地址和密钥后重载插件。")
+            return section
+        try:
+            async with asyncio.timeout(3):
+                model = await self.summaries.read(umo, fresh=fresh)
+            if model:
+                tag = "待更新" if model.get("is_stale") else "已更新"
+                if not model.get("content"):
+                    tag = "等待生成"
+                if model.get("last_refresh_failed_at"):
+                    tag = "刷新失败"
+                prompt_pending = (
+                    model.get("source_query")
+                    != summary_settings(self.config)["source_query"]
+                )
+                if prompt_pending:
+                    tag = "提示词待同步"
+                section.update(
+                    tag=tag,
+                    text=(
+                        f"上次完成：{display_time(model.get('last_refreshed_at'))}\n"
+                        f"计划（UTC）：{(model.get('trigger') or {}).get('refresh_cron') or '已暂停'}\n"
+                        + (
+                            "等待旧刷新任务完成后自动应用新提示词；旧摘要暂不注入聊天。"
+                            if prompt_pending
+                            else "自动刷新已暂停；修复服务后用 /hmem refresh 重试。"
+                            if model.get("last_refresh_failed_at")
+                            else "仅有新记忆时刷新；/hmem summary 查看，/hmem refresh 立即更新。"
+                        )
+                    ),
+                )
+            else:
+                section.update(
+                    tag="等待记忆",
+                    text="有记忆后后台自动创建总结；首次生成可能需要几分钟。",
+                )
+            if error := self.summaries.errors.get(umo):
+                section.update(
+                    tag="配置同步失败",
+                    text=f"{error}\n后台会重试同步配置；旧计划可能仍在运行。",
+                )
+        except (HindsightError, TimeoutError) as exc:
+            section.update(tag="读取失败", text=str(exc) or "读取超时")
+        return section
+
+    async def _summary_card(self, umo: str, argument: str) -> Card:
+        """Render a paged saved summary, with no Reflect call on inspection."""
+        try:
+            page = int(argument or "1")
+            if not 1 <= page <= 100:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                "用法：/hmem summary [页码] [--text]，页码为 1～100。"
+            ) from None
+        section = await self._summary_status(umo, fresh=True)
+        card = Card(
+            "会话长期摘要", subtitle=umo, badge=section["tag"], sections=[section]
+        )
+        if self.summaries.wanted(umo) and self.client:
+            model = await self.summaries.read(umo)
+            if model and model.get("content"):
+                text = model["content"]
+                # Two short panels remain legible even with wide participant IDs.
+                part = text[(page - 1) * 600 : page * 600]
+                for start in range(0, len(part), 300):
+                    card.sections.append(
+                        {
+                            "title": "摘要内容" if start == 0 else "续",
+                            "text": part[start : start + 300],
+                            "max_lines": 12,
+                        }
+                    )
+                if not part:
+                    card.sections.append(
+                        {"title": "暂无内容", "text": "页码已超出摘要范围。"}
+                    )
+                card.subtitle += f"\n第 {page} / {(len(text) + 599) // 600} 页"
+            operation = await self.summaries.latest_operation(umo) if model else None
+            if operation:
+                reason = (operation.get("details") or {}).get("failure_reason")
+                # Only a documented enum is safe; upstream error_message can
+                # contain private provider URLs, keys or full prompt content.
+                reasons = {
+                    "retrieval_failed": "检索失败",
+                    "no_answer": "没有生成答案",
+                    "empty_candidate": "生成结果为空",
+                    "unexpected_error": "服务内部异常",
+                    "structured_output_failed": "结构化输出失败",
+                    "delta_not_applied": "增量更新失败",
+                }
+                card.sections.append(
+                    {
+                        "title": "最近刷新任务",
+                        "tag": {
+                            "pending": "排队中",
+                            "processing": "生成中",
+                            "completed": "已完成",
+                            "failed": "失败",
+                            "cancelled": "已取消",
+                        }.get(operation.get("status"), "未知"),
+                        "text": reasons.get(reason, "")
+                        or "用 /hmem status 检查进度；详细错误请在 Hindsight 查看。",
+                    }
+                )
+        card.footer = "/hmem summary 2 翻页 · 末尾加 --text 复制文字\n只读取已保存摘要；/hmem refresh 会调用总结模型。"
         return card
 
     async def _inspection_card(self, umo: str, action: str, argument: str) -> Card:
@@ -808,6 +1003,25 @@ class HindsightConnector(Star):
                 if action == "enable":
                     self.stats_cache.pop(umo, None)
             self.wake.set()
+            summary_note = ""
+            if (
+                self.summaries
+                and self.client
+                and (
+                    self.config.get("summary_enabled", False)
+                    or umo in await self.summaries.registered()
+                )
+            ):
+                try:
+                    await self.summaries.sync(umo)
+                    summary_note = (
+                        "\n已恢复定期总结配置；有记忆后自动维护摘要。"
+                        if action == "enable"
+                        else "\n远端后续定期总结已暂停；已经排队或运行的刷新可能仍会完成。"
+                    )
+                except HindsightError as exc:
+                    summary_note = f"\n总结计划尚未同步：{exc}；后台会重试，远端旧计划可能仍在运行。"
+
             if action == "enable":
                 message = (
                     "当前会话已经启用，保留原有计时与队列。"
@@ -816,7 +1030,22 @@ class HindsightConnector(Star):
                 )
             else:
                 message = "已停用当前会话记忆：停止新采集、召回和后续提交。\n保留已有记忆与待处理材料，本轮未完成的采集作废。\n已发送的请求、已注入的内容及服务端任务无法撤回。用 /hmem enable 恢复。"
-            yield event.plain_result(message)
+            yield event.plain_result(message + summary_note)
+        elif action == "refresh":
+            if argument:
+                yield event.plain_result(
+                    "用法：/hmem refresh（调用模型，异步刷新当前会话摘要）"
+                )
+                return
+            try:
+                result = await self.summaries.refresh(umo)
+                yield event.plain_result(
+                    f"已安排或正在刷新当前会话摘要。任务：{result.get('operation_id', '未知')}\n刷新会调用总结模型；用 /hmem summary 或 /hmem status 查看结果。"
+                )
+            except (HindsightError, TimeoutError, ValueError) as exc:
+                yield event.plain_result(
+                    str(exc) or "请求超时，请先检查任务状态再重试。"
+                )
         elif action in {"flush", "retry"}:
             if argument:
                 yield event.plain_result(f"用法：/hmem {action}")
@@ -860,6 +1089,8 @@ class HindsightConnector(Star):
                             "用法：/hmem recall [--text]，只查看已有召回快照。"
                         )
                     card = await self._inspection_card(umo, action, argument)
+                elif action == "summary":
+                    card = await self._summary_card(umo, argument)
                 elif action in {"help", "?"}:
                     card = Card(
                         "记忆快捷操作",
@@ -872,7 +1103,7 @@ class HindsightConnector(Star):
                             },
                             {
                                 "title": "查看记忆",
-                                "text": "/hmem recent [页码] 最近记忆\n/hmem find 关键词 文本搜索",
+                                "text": "/hmem recent [页码] 最近记忆\n/hmem find 关键词 文本搜索\n/hmem summary [页码] 已生成的长期摘要",
                             },
                             {
                                 "title": "核对材料",
@@ -880,7 +1111,7 @@ class HindsightConnector(Star):
                             },
                             {
                                 "title": "开关与提交",
-                                "text": "/hmem enable（on） 开启 / 恢复\n/hmem disable（off） 暂停并保留数据\n/hmem flush 提交增量\n/hmem retry 重试失败任务",
+                                "text": "/hmem enable（on） 开启 / 恢复\n/hmem disable（off） 暂停并保留数据\n/hmem flush 提交增量\n/hmem retry 重试提取任务\n/hmem refresh 立即刷新摘要（调用模型）",
                             },
                         ],
                         footer="默认本地渲染图片；末尾加 --text 返回文字。\n查看指令不调用生成模型，也不触发记忆采集。",
@@ -902,6 +1133,10 @@ class HindsightConnector(Star):
             if state := event.get_extra(EVENT_KEY):
                 state.cancelled = True
         self.active.clear()
+        if self.summary_task:
+            self.summary_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.summary_task
         if self.task:
             self.task.cancel()
             with suppress(asyncio.CancelledError):

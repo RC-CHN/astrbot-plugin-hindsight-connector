@@ -61,6 +61,9 @@ async def plugin(adapter, tmp_path, monkeypatch):
     instance.task.cancel()
     with suppress(asyncio.CancelledError):
         await instance.task
+    instance.summary_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await instance.summary_task
     instance.client = SimpleNamespace(
         recall=AsyncMock(return_value=[{"text": "Prefers Python"}]),
         close=AsyncMock(),
@@ -958,3 +961,127 @@ async def test_reload_does_not_capture_a_previous_instances_inflight_turn(
     assert state.cancelled and not fresh.active
     await plugin.terminate()
     assert state.cancelled and not plugin.active
+
+
+async def test_saved_summary_uses_same_temporary_tail_and_never_changes_prefix(
+    adapter, plugin
+):
+    from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+
+    from connector.summary import DEFAULT_SUMMARY_PROMPT
+
+    plugin.config["summary_enabled"] = True
+    plugin.summaries.read = AsyncMock(
+        return_value={
+            "source_query": DEFAULT_SUMMARY_PROMPT,
+            "content": "participant:demo:101 待验收。" * 300,
+            "last_refreshed_at": "2026-10-08T00:00:00Z",
+            "is_stale": True,
+        }
+    )
+    plugin.client.recall.return_value = [{"text": "Grounded fact " * 600}]
+    event = Event()
+    req = adapter.ProviderRequest(
+        prompt="任务如何？",
+        system_prompt="Stable system",
+        contexts=[{"role": "user", "content": "unchanged history"}],
+    )
+    prefix = json.dumps(req.contexts)
+    await plugin.prepare_request(event, req)
+    memory = req.extra_user_content_parts[-1]
+    assert memory._no_save and "Saved session summary" in memory.text
+    assert len(plugin.recalls["allowed"]["body"]) <= 4800
+    assert "newer memories exist" in memory.text
+    assert req.system_prompt == "Stable system" and json.dumps(req.contexts) == prefix
+    messages = [
+        Message(
+            role="user",
+            content=[
+                adapter.TextPart(text=req.prompt),
+                memory,
+                adapter.TextPart(text="current attachment"),
+            ],
+        )
+    ]
+    await plugin.place_recall_last(event, SimpleNamespace(messages=messages))
+    assert messages[-1].content[-1] is memory
+    dumped = json.dumps(dump_messages_with_checkpoints(messages))
+    assert "Saved session summary" not in dumped and "hindsight_memory" not in dumped
+    await plugin.prepare_request(event, req)
+    assert plugin.summaries.read.await_count == 1
+    assert len(req.extra_user_content_parts) == 1
+
+
+async def test_summary_failure_does_not_discard_fact_recall(adapter, plugin):
+    plugin.config["summary_enabled"] = True
+    plugin.summaries.read = AsyncMock(side_effect=adapter.HindsightError(503))
+    req = adapter.ProviderRequest(prompt="remember?")
+    await plugin.prepare_request(Event(), req)
+    assert "Prefers Python" in req.extra_user_content_parts[-1].text
+    assert not plugin.recalls["allowed"]["summary"]
+
+
+async def test_edited_prompt_does_not_inject_previous_summary(adapter, plugin):
+    from connector.summary import DEFAULT_SUMMARY_PROMPT
+
+    plugin.config.update(summary_enabled=True, summary_prompt="New custom rules")
+    plugin.summaries.read = AsyncMock(
+        return_value={"source_query": DEFAULT_SUMMARY_PROMPT, "content": "OLD SUMMARY"}
+    )
+    req = adapter.ProviderRequest(prompt="remember?")
+    await plugin.prepare_request(Event(), req)
+    assert "OLD SUMMARY" not in req.extra_user_content_parts[-1].text
+    assert "Prefers Python" in req.extra_user_content_parts[-1].text
+
+
+async def test_new_summary_commands_are_admin_only_and_do_not_collect(adapter, plugin):
+    plugin.summaries.refresh = AsyncMock()
+    plugin.summaries.read = AsyncMock()
+    for command in ("summary --text", "refresh"):
+        event = Event(admin=False)
+        results = [item async for item in plugin.memory_command(event, command)]
+        assert "仅限" in results[0]
+        assert event.get_extra(adapter.SKIP_KEY) and not event.call_llm
+    assert not plugin.summaries.refresh.called and not plugin.summaries.read.called
+
+
+async def test_summary_inspection_is_read_only_and_text_is_paged(adapter, plugin):
+    from connector.summary import DEFAULT_SUMMARY_PROMPT
+
+    plugin.config["summary_enabled"] = True
+    plugin.summaries.read = AsyncMock(
+        return_value={
+            "source_query": DEFAULT_SUMMARY_PROMPT,
+            "content": "甲" * 600 + "第二页的记忆",
+            "is_stale": False,
+        }
+    )
+    plugin.summaries.latest_operation = AsyncMock(
+        return_value={
+            "status": "failed",
+            "details": {"failure_reason": "retrieval_failed"},
+            "error_message": "SECRET URL",
+        }
+    )
+    plugin.summaries.refresh = AsyncMock()
+    result = [item async for item in plugin.memory_command(Event(), "summary 2 --text")]
+    assert "第二页的记忆" in result[0] and "甲" not in result[0]
+    assert "检索失败" in result[0] and "SECRET URL" not in result[0]
+    assert not plugin.summaries.refresh.called
+
+
+async def test_disable_reports_remote_pause_failure_and_enable_requests_sync(
+    adapter, plugin
+):
+    plugin.config["summary_enabled"] = True
+    plugin.summaries.sync = AsyncMock(side_effect=adapter.HindsightError(503))
+    event = Event()
+    results = [item async for item in plugin.memory_command(event, "disable")]
+    assert not plugin.enabled("allowed")
+    assert "尚未同步" in results[0] and "503" in results[0]
+    plugin.summaries.sync.assert_awaited_once_with("allowed")
+    plugin.summaries.sync = AsyncMock()
+    results = [item async for item in plugin.memory_command(Event(), "enable")]
+    assert plugin.enabled("allowed")
+    plugin.summaries.sync.assert_awaited_once_with("allowed")
+    assert "已启用" in results[0]
