@@ -5,6 +5,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from .identity import speaker_label
+
 MEMORY_PREFIX = "<hindsight_memory>"
 OMITTED = "\n[Long content omitted]\n"
 FENCE = re.compile(r"(?ms)^\s*(`{3,}|~{3,})[^\n]*\n.*?(?:^\s*\1\s*$|\Z)")
@@ -96,6 +98,7 @@ def collect_material(
     limit: int = 6000,
     *,
     prompt_template: str = "",
+    source_metadata: dict[str, str] | None = None,
 ) -> tuple[list[tuple[str, str]], int]:
     """Keep prepared input only if it survived into the completed run context.
 
@@ -106,6 +109,7 @@ def collect_material(
         turn_id: Stable identifier of the originating platform event.
         limit: Maximum combined material characters for this turn.
         prompt_template: Exact configured wrapper to exclude after visibility checks.
+        source_metadata: Identity of the current input's author, not context authors.
 
     Returns:
         Source-keyed compact material and the eligible original character count.
@@ -132,7 +136,7 @@ def collect_material(
         elif role == "assistant" and not calls:
             final_visible.update(text_parts(content))
 
-    eligible: list[tuple[str, str]] = []
+    eligible: list[tuple[str, str, str]] = []
     for index, (kind, text) in enumerate(candidates):
         if text and text in visible:
             if kind == "user":
@@ -145,12 +149,32 @@ def collect_material(
                 if kind == "context"
                 else f"turn:{turn_id}:input:{index}"
             )
-            eligible.append((source, "[User context]\n" + text))
+            label = (
+                "[Current user message; speaker="
+                + speaker_label(source_metadata or {})
+                + "]\n"
+                if kind == "user"
+                else "[Additional model-visible context; preserve its own speakers]\n"
+            )
+            if (
+                kind == "context"
+                and (source_metadata or {}).get("chat_type") == "group"
+            ):
+                label += (
+                    "[Attribution: nickname-only speakers have UNKNOWN account IDs. "
+                    "Omit their personal claims; do not resolve them using the current "
+                    "user or identity reminders.]\n"
+                )
+            eligible.append((source, label, text))
     if final_text and final_text in final_visible:
         eligible.append(
-            (f"turn:{turn_id}:answer", "[Assistant final answer]\n" + final_text)
+            (
+                f"turn:{turn_id}:answer",
+                "[Assistant final answer; speaker=assistant]\n",
+                final_text,
+            )
         )
-    original_chars = sum(len(text) for _, text in eligible)
+    original_chars = sum(len(label) + len(text) for _, label, text in eligible)
     if not eligible:
         return [], original_chars
 
@@ -160,12 +184,13 @@ def collect_material(
     answer_budget = min(2400, limit // 2) if has_answer and input_count else limit
     input_budget = limit - answer_budget if has_answer else limit
     result = []
-    for key, text in eligible:
+    for key, label, text in eligible:
         budget = (
             answer_budget
             if key.endswith(":answer")
             else input_budget // max(1, input_count)
         )
-        if budget >= 80:
-            result.append((key, compact_text(text, budget)))
+        if budget - len(label) >= 80:
+            # Never cut identity labels while folding or truncating the body.
+            result.append((key, label + compact_text(text, budget - len(label))))
     return result, original_chars

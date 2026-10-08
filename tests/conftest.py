@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -39,3 +40,97 @@ def adapter(tmp_path_factory):
     sys.modules[name] = package
     spec.loader.exec_module(package)
     return importlib.import_module(name + ".main")
+
+
+@pytest.fixture
+def astrbot_group_request(adapter):
+    """Build synthetic requests using AstrBot's actual group-context producers."""
+    from types import SimpleNamespace
+
+    from astrbot.builtin_stars.astrbot.group_chat_context import GroupChatContext
+    from astrbot.core.astr_main_agent import (
+        _append_system_reminders,
+        _process_quote_message,
+    )
+    from astrbot.core.message.components import Plain, Reply
+    from astrbot.core.platform.astr_message_event import AstrMessageEvent
+    from astrbot.core.platform.astrbot_message import (
+        AstrBotMessage,
+        Group,
+        MessageMember,
+    )
+    from astrbot.core.platform.message_type import MessageType
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+    async def build(scope, account, nickname, text, *, history=(), quote=None):
+        platform, _, room = scope.split(":", 2)
+
+        def event_for(account, nickname, text):
+            message = AstrBotMessage()
+            message.type = MessageType.GROUP_MESSAGE
+            message.sender = MessageMember(user_id=account, nickname=nickname)
+            message.group = Group(group_id=room, group_name="Fictional testing group")
+            message.self_id = "fictional-assistant"
+            message.session_id = room
+            message.message_id = uuid.uuid4().hex
+            message.message = [Plain(text)]
+            message.message_str = text
+            message.raw_message = {}
+            return AstrMessageEvent(
+                text,
+                message,
+                PlatformMetadata(
+                    name="aiocqhttp",
+                    description="Fictional testing adapter",
+                    id=platform,
+                ),
+                room,
+            )
+
+        group = GroupChatContext(
+            None,
+            SimpleNamespace(
+                get_config=lambda **_: {
+                    "provider_settings": {"image_caption_prompt": ""},
+                    "provider_ltm_settings": {
+                        "image_caption": False,
+                        "active_reply": {
+                            "method": "possibility_reply",
+                            "possibility_reply": 0,
+                        },
+                    },
+                }
+            ),
+        )
+        for prior_account, prior_name, prior_text in history:
+            await group.handle_message(event_for(prior_account, prior_name, prior_text))
+        event = event_for(account, nickname, text)
+        if quote:
+            quote_id, quote_name, quote_text = quote
+            event.message_obj.message.insert(
+                0,
+                Reply(
+                    id="fictional-quote",
+                    sender_id=quote_id,
+                    sender_nickname=quote_name,
+                    message_str=quote_text,
+                    chain=[Plain(quote_text)],
+                ),
+            )
+        await group.handle_message(event)
+        req = adapter.ProviderRequest(prompt=text, system_prompt="Stable system prompt")
+        await _process_quote_message(event, req, "", SimpleNamespace())
+        _append_system_reminders(
+            event,
+            req,
+            {
+                "identifier": True,
+                "datetime_system_prompt": True,
+                "group_name_display": True,
+            },
+            "Asia/Shanghai",
+        )
+        await group.on_req_llm(event, req)
+        return event, req
+
+    return build

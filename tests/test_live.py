@@ -101,7 +101,7 @@ async def test_retain_idempotency_and_recall_against_live_service(store):
             "GET", f"/v1/default/banks/{bank}/documents/{document_id}"
         )
         meta = document["document_metadata"]
-        assert meta["source_schema"] == "2"
+        assert meta["source_schema"] == "3"
         assert meta["message_time_coverage"] == "complete"
         origin = json.loads(meta["source_increments"])[0]
         assert origin["message_id"] == "fictional-message"
@@ -214,6 +214,287 @@ async def test_live_extraction_selectivity(case, content):
         assert not (
             await client.request("GET", f"/v1/default/banks/{bank}/operations")
         )["operations"]
+    finally:
+        try:
+            if created:
+                await client.request("DELETE", f"/v1/default/banks/{bank}")
+        finally:
+            await client.close()
+
+
+@pytest.mark.astrbot
+async def test_live_group_attribution_survives_consolidation_rename_and_recall(
+    store,
+    adapter,
+    astrbot_group_request,
+):
+    from types import SimpleNamespace
+
+    from astrbot.core.agent.message import Message
+
+    url, key = (
+        os.environ.get("HINDSIGHT_TEST_URL"),
+        os.environ.get("HINDSIGHT_TEST_KEY"),
+    )
+    if not url or not key:
+        pytest.skip(
+            "Set HINDSIGHT_TEST_URL and HINDSIGHT_TEST_KEY for live integration"
+        )
+    scope = "demo:GroupMessage:" + uuid.uuid4().hex
+    bank = store.bank_id(scope)
+    client = HindsightClient(url, key)
+    worker = OutboxWorker(store, client, {}, lambda umo: umo == scope, set)
+    created = False
+
+    plugin = adapter.HindsightConnector(
+        SimpleNamespace(),
+        {
+            "umo_whitelist": [scope],
+            "recall_timeout_seconds": 2,
+            "recall_max_tokens": 1200,
+            "recall_top_k": 5,
+        },
+    )
+    plugin.store = store
+
+    async def capture(account, nickname, text, *, history=(), quote=None):
+        event, req = await astrbot_group_request(
+            scope, account, nickname, text, history=history, quote=quote
+        )
+        original = [part.text for part in req.extra_user_content_parts]
+        assert any("User ID: " + account in part for part in original)
+        if history:
+            block = next(part for part in original if "BEGIN CONTEXT" in part)
+            assert "participant:" not in block
+            assert all(account not in block for account, _, _ in history)
+        if quote:
+            block = next(part for part in original if "<Quoted Message>" in part)
+            assert quote[0] not in block and quote[1] in block
+        await plugin.prepare_request(event, req)
+        run = SimpleNamespace(
+            messages=[
+                Message(
+                    role="user",
+                    content=[
+                        adapter.TextPart(text=req.prompt),
+                        *req.extra_user_content_parts,
+                    ],
+                )
+            ]
+        )
+        await plugin.place_recall_last(event, run)
+        await plugin.remember_current_context(event)
+        run.messages.append(Message(role="assistant", content="Acknowledged."))
+        await plugin.finish_turn(
+            event,
+            run,
+            adapter.LLMResponse(role="assistant", completion_text="Acknowledged."),
+        )
+
+    async def settled():
+        async with asyncio.timeout(240):
+            while True:
+                await worker.tick()
+                states = (await store.status(scope))["jobs"]
+                assert not states.get("failed") and not states.get("blocked")
+                operations = (
+                    await client.request("GET", f"/v1/default/banks/{bank}/operations")
+                )["operations"]
+                assert not any(op["status"] == "failed" for op in operations)
+                if (
+                    not any(
+                        states.get(state) for state in ("queued", "submitted", "retry")
+                    )
+                    and operations
+                    and all(op["status"] == "completed" for op in operations)
+                ):
+                    return
+                await asyncio.sleep(3)
+
+    async def memories():
+        return (
+            await client.request(
+                "GET",
+                f"/v1/default/banks/{bank}/memories/list",
+                params={"limit": 100, "state": "valid"},
+            )
+        )["items"]
+
+    try:
+        await client.ensure_bank(bank, "Temporary group attribution integration test")
+        created = True
+        await capture(
+            "101",
+            "Sam",
+            "Please remember: I have two cats. I never drink tea and prefer water.",
+        )
+        await capture(
+            "202",
+            "Sam",
+            "Please remember I am allergic to cats and do not own any. I prefer tea and dislike coffee.",
+            history=[("303", "Sam", "Good evening, I am just passing by.")],
+            quote=("101", "Sam", "I have two cats."),
+        )
+        await worker.tick()
+        await settled()
+        first = await memories()
+        assert any(
+            "participant:demo:101" in item["text"] and "water" in item["text"].lower()
+            for item in first
+        )
+        assert any(
+            "participant:demo:202" in item["text"] and "allerg" in item["text"].lower()
+            for item in first
+        )
+        await capture(
+            "101",
+            "Robin",
+            "Remember: code examples should use Python with type annotations.",
+        )
+        await worker.tick()
+        await settled()
+        items = await memories()
+        observations = [item for item in items if item["fact_type"] == "observation"]
+        assert observations
+        for item in items:
+            # These samples describe independent personal facts, never shared facts.
+            assert (
+                sum(
+                    identity in item["text"]
+                    for identity in ("participant:demo:101", "participant:demo:202")
+                )
+                == 1
+            ), item
+            if item["fact_type"] == "world":
+                identity = next(
+                    value
+                    for value in ("participant:demo:101", "participant:demo:202")
+                    if value in item["text"]
+                )
+                assert identity in str(item["entities"])
+        assert any(
+            "participant:demo:101" in item["text"] and "python" in item["text"].lower()
+            for item in observations
+        )
+        assert any(
+            "participant:demo:202" in item["text"] and "allerg" in item["text"].lower()
+            for item in observations
+        )
+        recalled = await client.recall(
+            bank,
+            "Current participant: participant:demo:202 (Sam). What is my allergy?",
+            1200,
+        )
+        assert any(
+            "participant:demo:202" in item["text"] and "allerg" in item["text"].lower()
+            for item in recalled
+        )
+    finally:
+        try:
+            if created:
+                await client.request("DELETE", f"/v1/default/banks/{bank}")
+        finally:
+            await client.close()
+
+
+@pytest.mark.astrbot
+@pytest.mark.parametrize(
+    "nickname,current,history,quote,preference,unattributed",
+    [
+        (
+            "Sam",
+            "Remember I prefer tea.",
+            "Please remember I keep three parrots at home.",
+            "I am vegetarian. Please remember that.",
+            "tea",
+            ("parrot", "vegetarian"),
+        ),
+        (
+            "小林",
+            "记住，我做自动化脚本首选 Python。",
+            "记一下，我家养了三只仓鼠。",
+            "记住，我对花生过敏。",
+            "python",
+            ("仓鼠", "花生"),
+        ),
+    ],
+)
+async def test_live_astrbot_nickname_only_history_and_quote_are_not_the_current_user(
+    adapter,
+    astrbot_group_request,
+    nickname,
+    current,
+    history,
+    quote,
+    preference,
+    unattributed,
+):
+    from connector.identity import source_identity
+    from connector.material import collect_material
+
+    url, key = (
+        os.environ.get("HINDSIGHT_TEST_URL"),
+        os.environ.get("HINDSIGHT_TEST_KEY"),
+    )
+    if not url or not key:
+        pytest.skip(
+            "Set HINDSIGHT_TEST_URL and HINDSIGHT_TEST_KEY for live integration"
+        )
+    event, req = await astrbot_group_request(
+        "demo:GroupMessage:fictional-room",
+        "202",
+        nickname,
+        current,
+        history=[("303", nickname, history)],
+        quote=("404", nickname, quote),
+    )
+    candidates = [
+        ("user", req.prompt),
+        *(("context", part.text) for part in req.extra_user_content_parts),
+    ]
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": text} for _, text in candidates],
+        }
+    ]
+    material, _ = collect_material(
+        candidates,
+        messages,
+        "",
+        "fixture",
+        source_metadata=source_identity(event.unified_msg_origin, event.message_obj),
+    )
+    content = "[Chat type: group]\n" + "\n\n".join(text for _, text in material)
+    bank = "connector-group-eval-" + uuid.uuid4().hex
+    client = HindsightClient(url, key)
+    client.http.timeout = 120
+    created = False
+    try:
+        await client.ensure_bank(bank, "Temporary AstrBot group input quality test")
+        created = True
+        result = await client.request(
+            "POST",
+            f"/v1/default/banks/{bank}/memories/dry-run-extract",
+            {
+                "content": content,
+                "context": "Group conversation with multiple participants. Unknown authors cannot be assigned to the current participant.",
+            },
+        )
+        facts = result["facts"]
+        assert any(
+            "participant:demo:202" in fact["text"]
+            and preference in fact["text"].lower()
+            for fact in facts
+        ), facts
+        for fact in facts:
+            text = fact["text"].lower()
+            assert (
+                "participant:demo:303" not in text
+                and "participant:demo:404" not in text
+            )
+            assert not any(claim in text for claim in unattributed), fact
+        assert (await client.stats(bank))["total_nodes"] == 0
     finally:
         try:
             if created:

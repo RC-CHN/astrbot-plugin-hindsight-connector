@@ -8,7 +8,12 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
-from .policy import LEGACY_RETAIN_MISSION, RETAIN_DEFAULTS
+from .policy import (
+    LEGACY_RETAIN_MISSION,
+    RETAIN_DEFAULTS,
+    RETAIN_MISSION,
+    V023_RETAIN_INSTRUCTIONS,
+)
 
 
 class HindsightError(Exception):
@@ -325,17 +330,26 @@ class HindsightClient:
         else:
             config = data.get("config", {})
             overrides = data.get("overrides", {})
-            if (
+            legacy = (
                 overrides.get("retain_mission") == LEGACY_RETAIN_MISSION
                 and config.get("retain_extraction_mode") == "concise"
-                and not config.get("retain_strategies")
                 and not config.get("retain_custom_instructions")
-            ):
+            )
+            previous = (
+                overrides.get("retain_mission") == RETAIN_MISSION
+                and config.get("retain_extraction_mode") == "custom"
+                and overrides.get("retain_custom_instructions")
+                == V023_RETAIN_INSTRUCTIONS
+            )
+            if (legacy or previous) and not config.get("retain_strategies"):
                 updates = {
                     key: value
                     for key, value in RETAIN_DEFAULTS.items()
                     if key != "retain_chunk_size"
                 }
+                if config.get("observations_mission"):
+                    # A human-authored consolidation policy remains authoritative.
+                    updates.pop("observations_mission")
                 if (
                     "retain_chunk_size" not in overrides
                     and config.get("retain_chunk_size") == 3000

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.4
+
+- Preserve platform-scoped participant IDs in group and private memory material, distinguishing current input, quoted/context authors and assistant answers.
+- Keep personal attribution through extraction and observation consolidation; distinguish identical nicknames, renamed accounts and unknown authors.
+- Include current group speaker identity in recall queries and temporary tail injection while preserving historical cache prefixes and UMO isolation.
+- Upgrade only exact plugin defaults, preserving custom extraction/consolidation policies and immutable queued requests.
+- Add unit, AstrBot compatibility and isolated live tests covering multi-participant attribution, consolidation and recall using AstrBot-generated group context.
+
 ## v0.2.3
 
 - Count memory rounds at new user-message boundaries; tool traffic and existing history do not add rounds. Keep AstrBot core unchanged.

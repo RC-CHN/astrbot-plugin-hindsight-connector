@@ -40,7 +40,9 @@ def test_template_cleaning_requires_original_prompt_to_be_model_visible():
         "t",
         prompt_template=template,
     )
-    assert material == [("turn:t:input:0", "[User context]\nI prefer Python")]
+    assert material[0][0] == "turn:t:input:0"
+    assert material[0][1].startswith("[Current user message; speaker=")
+    assert material[0][1].endswith("\nI prefer Python")
     assert raw == len(material[0][1])
     missing, _ = collect_material(
         [("user", prepared)],
@@ -104,7 +106,7 @@ def test_excludes_tools_reasoning_recall_and_unseen_input():
         "DROPPED_INPUT",
     ]:
         assert excluded not in payload
-    assert raw < 200
+    assert raw < 300
 
 
 def test_large_code_and_lines_are_deterministically_folded():

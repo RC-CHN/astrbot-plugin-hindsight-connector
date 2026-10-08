@@ -797,3 +797,125 @@ async def test_invalid_source_time_stays_unknown_and_invalid_timezone_falls_back
     await plugin.prepare_request(event, adapter.ProviderRequest(prompt="Visible input"))
     origin = event.get_extra(adapter.EVENT_KEY).source_metadata
     assert "user_message_at" not in origin and origin["timezone"] == "UTC"
+
+
+async def test_group_recall_and_material_preserve_speaker_without_changing_cache_prefix(
+    adapter, plugin
+):
+    from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+
+    scope = "demo:GroupMessage:room"
+    plugin.config["umo_whitelist"].append(scope)
+    event = Event(scope)
+    event.message_obj.sender = SimpleNamespace(user_id="101", nickname="Sam")
+    req = adapter.ProviderRequest(
+        prompt="What do I usually drink?",
+        system_prompt="Stable system",
+        contexts=[{"role": "user", "content": "Previous input"}],
+        extra_user_content_parts=[
+            adapter.TextPart(text="[Sam]: quoted statement from an unknown participant")
+        ],
+    )
+    before = json.dumps(req.contexts)
+    await plugin.prepare_request(event, req)
+    query = plugin.client.recall.await_args.args[1]
+    assert "participant:demo:101" in query and req.prompt in query
+    assert (
+        req.prompt == "What do I usually drink?"
+        and req.system_prompt == "Stable system"
+    )
+    assert json.dumps(req.contexts) == before
+    state = event.get_extra(adapter.EVENT_KEY)
+    assert state.source_metadata["chat_type"] == "group"
+    assert '"id":"participant:demo:101"' in state.memory
+    assert "uncertain ownership" in state.memory
+    run = SimpleNamespace(
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    adapter.TextPart(text=req.prompt),
+                    *req.extra_user_content_parts,
+                ],
+            )
+        ]
+    )
+    await plugin.place_recall_last(event, run)
+    run.messages.append(Message(role="assistant", content="I found some memories."))
+    await plugin.finish_turn(
+        event,
+        run,
+        adapter.LLMResponse(role="assistant", completion_text="I found some memories."),
+    )
+    await plugin.store.force_flush(scope)
+    await plugin.store.prepare_batches(enabled=lambda _: True, active=set(), now=100)
+    job = (await plugin.store.due_jobs(float("inf")))[0]
+    item = json.loads(job["payload"])["items"][0]
+    assert item["metadata"]["chat_type"] == "group"
+    assert json.loads(item["metadata"]["participant_ids"]) == ["participant:demo:101"]
+    assert (
+        "participant:demo:101" in item["content"]
+        and "chat_type=group" in item["content"]
+    )
+    assert "Additional model-visible context" in item["content"]
+    assert "hindsight_memory" not in json.dumps(
+        dump_messages_with_checkpoints(run.messages)
+    )
+
+
+async def test_astrbot_generated_group_history_and_quotes_do_not_gain_hidden_account_ids(
+    adapter, plugin, astrbot_group_request
+):
+    from astrbot.core.agent.message import Message
+
+    scope = "demo:GroupMessage:room"
+    plugin.config["umo_whitelist"].append(scope)
+    event, req = await astrbot_group_request(
+        scope,
+        "202",
+        "Sam",
+        "I prefer tea.",
+        history=[("303", "Sam", "I keep three parrots.")],
+        quote=("404", "Sam", "I am vegetarian."),
+    )
+    parts = [part.text for part in req.extra_user_content_parts]
+    reminder = next(part for part in parts if "User ID:" in part)
+    history = next(part for part in parts if "BEGIN CONTEXT" in part)
+    quote = next(part for part in parts if "<Quoted Message>" in part)
+    assert "User ID: 202, Nickname: Sam" in reminder
+    assert "[Sam/" in history and "three parrots" in history
+    assert "(Sam): I am vegetarian." in quote
+    assert "303" not in history and "404" not in quote
+    await plugin.prepare_request(event, req)
+    run = SimpleNamespace(
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    adapter.TextPart(text=req.prompt),
+                    *req.extra_user_content_parts,
+                ],
+            )
+        ]
+    )
+    await plugin.place_recall_last(event, run)
+    await plugin.remember_current_context(event)
+    run.messages.append(Message(role="assistant", content="Acknowledged."))
+    await plugin.finish_turn(
+        event,
+        run,
+        adapter.LLMResponse(role="assistant", completion_text="Acknowledged."),
+    )
+    await plugin.worker.tick()
+    item = json.loads((await plugin.store.due_jobs(float("inf")))[0]["payload"])[
+        "items"
+    ][0]
+    assert "participant:demo:202" in item["content"]
+    assert (
+        "participant:demo:303" not in item["content"]
+        and "participant:demo:404" not in item["content"]
+    )
+    for part in item["content"].split(
+        "[Additional model-visible context; preserve its own speakers]"
+    )[1:]:
+        assert "participant:demo:202" not in part

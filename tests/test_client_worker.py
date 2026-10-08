@@ -414,3 +414,60 @@ async def test_chunk_upgrade_preserves_explicit_bank_and_nonstandard_server_choi
         assert updates == ({"retain_chunk_size": expected} if expected else {})
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(
+    "custom_extraction,custom_observations,strategies",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
+async def test_v023_policy_upgrade_preserves_human_customizations(
+    custom_extraction, custom_observations, strategies
+):
+    from connector.policy import V023_RETAIN_INSTRUCTIONS
+
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "overrides": {
+                    "retain_mission": RETAIN_MISSION,
+                    "retain_custom_instructions": "Human custom rule"
+                    if custom_extraction
+                    else V023_RETAIN_INSTRUCTIONS,
+                    "retain_chunk_size": 9000,
+                },
+                "config": {
+                    "retain_extraction_mode": "custom",
+                    "retain_strategies": {"custom": {}} if strategies else None,
+                    "observations_mission": "Custom synthesis"
+                    if custom_observations
+                    else None,
+                },
+            },
+        )
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    try:
+        await client.ensure_bank("bank", "label")
+        if custom_extraction or strategies:
+            assert [r.method for r in calls] == ["GET"]
+        else:
+            updates = json.loads(calls[-1].content)["updates"]
+            assert (
+                updates["retain_custom_instructions"]
+                == RETAIN_DEFAULTS["retain_custom_instructions"]
+            )
+            assert "retain_chunk_size" not in updates
+            assert ("observations_mission" in updates) is not custom_observations
+    finally:
+        await client.close()

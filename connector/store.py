@@ -231,6 +231,12 @@ class MemoryStore:
                     selected, blocks, origins, size = [], [], [], 0
                     for turn in pending:
                         origin = json.loads(turn["source_meta"])
+                        origin.setdefault(
+                            "chat_type",
+                            {"GroupMessage": "group", "FriendMessage": "private"}.get(
+                                umo.split(":", 2)[1] if ":" in umo else "", "unknown"
+                            ),
+                        )
                         origin.update(
                             turn_id=turn["id"],
                             conversation_id=turn["conversation_id"],
@@ -250,7 +256,7 @@ class MemoryStore:
                         else:
                             time_label = "User message time unknown"
                         block = (
-                            f"[Conversation increment: {time_label}; "
+                            f"[Conversation increment; chat_type={origin['chat_type']}: {time_label}; "
                             f"capture completed at {origin['capture_completed_at']}]\n{turn['content']}"
                         )
                         if selected and size + len(block) + 2 > max_batch_chars:
@@ -275,7 +281,17 @@ class MemoryStore:
                     metadata = {
                         "source": "astrbot",
                         "umo": umo,
-                        "source_schema": "2",
+                        "source_schema": "3",
+                        "chat_type": origins[0]["chat_type"],
+                        "participant_ids": json.dumps(
+                            sorted(
+                                {
+                                    origin["participant_id"]
+                                    for origin in origins
+                                    if origin.get("participant_id")
+                                }
+                            )
+                        ),
                         "conversation_ids": json.dumps(conversation_ids),
                         "user_rounds": str(
                             sum(turn["round_count"] for turn in selected)
@@ -308,6 +324,11 @@ class MemoryStore:
                                     "Tool results and reasoning are excluded. Resolve relative dates using each block's "
                                     "user-message time and explicit timezone. Capture and batching times describe processing, "
                                     "not when the described events happened. Do not infer missing event times."
+                                    " Each Current user message has its own speaker label, which does not apply to "
+                                    "Additional model-visible context or quotations. Preserve their own authors; "
+                                    "do not guess IDs from nicknames. Group members are separate subjects, not one user. "
+                                    "Legacy User context blocks may mix authors; source metadata identifies the "
+                                    "triggering event only, not the authors of all background text."
                                 ),
                                 "timestamp": max(
                                     origin.get(
