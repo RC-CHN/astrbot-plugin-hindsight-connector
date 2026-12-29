@@ -28,15 +28,15 @@ async def test_read_does_not_create_a_missing_bank():
         await client.close()
 
 
-@pytest.mark.parametrize("exists", [True, False])
-async def test_preserves_existing_bank_configuration(exists):
+@pytest.mark.parametrize("settings", [None, {}, RETAIN_DEFAULTS])
+async def test_preserves_existing_bank_configuration(settings):
     requests = []
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(
-            200 if exists or request.method == "PUT" else 404, json={}
-        )
+        if settings is None:
+            return httpx.Response(200 if request.method == "PUT" else 404, json={})
+        return httpx.Response(200, json={"config": settings, "overrides": settings})
 
     client = HindsightClient(
         "https://memory.example", "test-key", httpx.MockTransport(respond)
@@ -44,7 +44,9 @@ async def test_preserves_existing_bank_configuration(exists):
     try:
         await client.ensure_bank("bank", "label")
         await client.ensure_bank("bank", "label")
-        assert [r.method for r in requests] == (["GET"] if exists else ["GET", "PUT"])
+        assert [r.method for r in requests] == (
+            ["GET", "PUT"] if settings is None else ["GET"]
+        )
         assert requests[0].url.path.endswith("/config")
     finally:
         await client.close()
@@ -425,7 +427,7 @@ async def test_chunk_upgrade_preserves_explicit_bank_and_nonstandard_server_choi
         (False, False, True),
     ],
 )
-@pytest.mark.parametrize("version", ["0.2.3", "0.2.4"])
+@pytest.mark.parametrize("version", ["0.2.3", "0.2.4", "0.3.1"])
 @pytest.mark.parametrize("custom_consolidation", [False, True])
 async def test_prior_policy_upgrade_preserves_human_customizations(
     custom_extraction, custom_observations, strategies, version, custom_consolidation
@@ -434,12 +436,16 @@ async def test_prior_policy_upgrade_preserves_human_customizations(
         V023_RETAIN_INSTRUCTIONS,
         V024_OBSERVATIONS_MISSION,
         V024_RETAIN_INSTRUCTIONS,
+        V031_OBSERVATIONS_MISSION,
+        V031_RETAIN_INSTRUCTIONS,
+        V031_RETAIN_MISSION,
     )
 
-    prior_instructions = (
-        V023_RETAIN_INSTRUCTIONS if version == "0.2.3" else V024_RETAIN_INSTRUCTIONS
-    )
-    prior_observations = None if version == "0.2.3" else V024_OBSERVATIONS_MISSION
+    prior_instructions, prior_observations = {
+        "0.2.3": (V023_RETAIN_INSTRUCTIONS, None),
+        "0.2.4": (V024_RETAIN_INSTRUCTIONS, V024_OBSERVATIONS_MISSION),
+        "0.3.1": (V031_RETAIN_INSTRUCTIONS, V031_OBSERVATIONS_MISSION),
+    }[version]
 
     calls = []
 
@@ -449,7 +455,7 @@ async def test_prior_policy_upgrade_preserves_human_customizations(
             200,
             json={
                 "overrides": {
-                    "retain_mission": RETAIN_MISSION,
+                    "retain_mission": V031_RETAIN_MISSION,
                     "retain_custom_instructions": "Human custom rule"
                     if custom_extraction
                     else prior_instructions,
@@ -479,6 +485,7 @@ async def test_prior_policy_upgrade_preserves_human_customizations(
             assert [r.method for r in calls] == ["GET"]
         else:
             updates = json.loads(calls[-1].content)["updates"]
+            assert updates["retain_mission"] == RETAIN_MISSION
             assert (
                 updates["retain_custom_instructions"]
                 == RETAIN_DEFAULTS["retain_custom_instructions"]

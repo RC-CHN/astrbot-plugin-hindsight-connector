@@ -974,7 +974,9 @@ async def test_saved_summary_uses_same_temporary_tail_and_never_changes_prefix(
     plugin.summaries.read = AsyncMock(
         return_value={
             "source_query": DEFAULT_SUMMARY_PROMPT,
-            "content": "participant:demo:101 待验收。" * 300,
+            "content": "\n".join(
+                f"【participant:demo:101】项目 {i} 待验收。" for i in range(300)
+            ),
             "last_refreshed_at": "2026-10-08T00:00:00Z",
             "is_stale": True,
         }
@@ -992,6 +994,7 @@ async def test_saved_summary_uses_same_temporary_tail_and_never_changes_prefix(
     assert memory._no_save and "Saved session summary" in memory.text
     assert len(plugin.recalls["allowed"]["body"]) <= 4800
     assert "newer memories exist" in memory.text
+    assert "项目 7 待验收。" in memory.text and "项目 8 " not in memory.text
     assert req.system_prompt == "Stable system" and json.dumps(req.contexts) == prefix
     messages = [
         Message(

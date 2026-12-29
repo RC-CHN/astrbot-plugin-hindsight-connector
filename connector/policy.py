@@ -8,7 +8,7 @@ LEGACY_RETAIN_MISSION = (
     "Do not invent facts or reconstruct omitted code, logs or tool results."
 )
 
-RETAIN_MISSION = (
+V031_RETAIN_MISSION = (
     "Select only information likely useful in future conversations: explicit stable preferences "
     "and personal facts, enduring relationships, confirmed decisions and commitments, and concrete "
     "project outcomes or unresolved next steps. Honor explicit requests to remember an item, "
@@ -62,7 +62,7 @@ ASSISTANT_RULES = """ASSISTANT SELF-ATTRIBUTION: This is the bot's conversationa
 
 STATUS_RULES = """STATUS EVOLUTION: For the same identified task, owner and scope, use the chronology of the actual statements to distinguish earlier pending work from later reported completion, cancellation or reopening. Keep concrete outcomes and unresolved next steps useful for future conversations. A later explicit completion report supersedes the earlier pending status for that task; do not keep reminding the user to do completed work. Preserve who reported completion, when known, and whether verification or another step remains outstanding. Do not close an entire project because one subtask is done, or close another person's similar task. If the object, ordering or completion evidence is unclear, preserve uncertainty rather than infer success. Raw past facts may remain as history; the consolidated observation should clearly state the latest supported status, with older status marked as historical."""
 
-RETAIN_INSTRUCTIONS = (
+V031_RETAIN_INSTRUCTIONS = (
     V024_RETAIN_INSTRUCTIONS
     + "\n\n"
     + ASSISTANT_RULES
@@ -70,8 +70,37 @@ RETAIN_INSTRUCTIONS = (
     + STATUS_RULES
 )
 
-OBSERVATIONS_MISSION = (
+V031_OBSERVATIONS_MISSION = (
     V024_OBSERVATIONS_MISSION + "\n\n" + ASSISTANT_RULES + "\n\n" + STATUS_RULES
+)
+
+RETAIN_MISSION = (
+    "Keep the smallest set of facts useful in a later conversation. Prioritize "
+    "explicit personal preferences, corrections, opt-outs, confirmed decisions, "
+    "scoped commitments, outcomes and unresolved work. Keep explicit requests to "
+    "remember information, including dates and temporary commitments. Retain concrete "
+    "interactions when they affect future decisions. Preserve who said, requested, "
+    "performed or reported each action, with exact supplied IDs and source language. "
+    "Only explicit evidence can establish a relationship, consent, authority or a "
+    "standing preference. Questions, jokes, role-play, quoted wording, automated "
+    "reminders and another person's actions cannot establish them. Omit idle chat, "
+    "boilerplate, routine broadcasts, repeated acknowledgments and transient checks. "
+    "Return no facts when nothing qualifies. Never reconstruct omitted tool output."
+)
+
+INTERACTION_RULES = """Keep each task, its requester, its recorded creator and each affected participant distinct. Someone adding another member to a task does not establish that member's consent. A request to stop applies only to the named person and task. A bot reporting a change is evidence of the report, not independent verification. Record an explicit refusal or correction even if the bot repeats an older status.
+
+For repeated accounts of the same event, keep one current statement per subject, task and scope. Preserve relevant constraints, dates, concrete quantities and unresolved conflicts. Omit unchanged progress reports, recurring notification text, reminder lists and retries that add no durable information. Never infer personal relationships or motives from a reminder's wording or from being mentioned together."""
+
+RETAIN_INSTRUCTIONS = V031_RETAIN_INSTRUCTIONS + "\n\n" + INTERACTION_RULES
+
+OBSERVATIONS_MISSION = (
+    V031_OBSERVATIONS_MISSION
+    + "\n\n"
+    + INTERACTION_RULES
+    + "\nWhen the same subject, object and scope already have an observation, "
+    "update it with the new evidence. Keep distinct tasks and durable preferences "
+    "separate. Repeated assistant reports do not outweigh a participant's correction."
 )
 
 RETAIN_DEFAULTS = {
