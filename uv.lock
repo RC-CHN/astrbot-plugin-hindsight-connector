@@ -48,7 +48,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.21,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "jieba", specifier = ">=0.42.1,<1" },
-    { name = "pillow", specifier = ">=11,<13" },
+    { name = "pillow", specifier = ">=11,<14" },
 ]
 
 [package.metadata.requires-dev]
