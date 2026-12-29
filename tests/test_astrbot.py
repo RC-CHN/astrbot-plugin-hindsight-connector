@@ -1049,6 +1049,9 @@ async def test_prefetch_overlaps_other_hooks_and_uses_one_read(adapter, plugin):
 
 async def test_automatic_queries_are_isolated_from_the_active_tool(adapter, plugin):
     import httpx
+    from astrbot.core.astr_agent_runtime.tools.message_tools import (
+        GetGroupMessageHistoryTool,
+    )
 
     requests = []
 
@@ -1070,6 +1073,7 @@ async def test_automatic_queries_are_isolated_from_the_active_tool(adapter, plug
     ]
     req = adapter.ProviderRequest(
         prompt="@Bot那@Alex呢？",
+        func_tool=adapter.ToolSet(tools=[GetGroupMessageHistoryTool()]),
         extra_user_content_parts=[
             adapter.TextPart(
                 text="<Quoted Message>\n(Pat): GPU 的 CUDA 版本\n</Quoted Message>"
@@ -1092,10 +1096,17 @@ async def test_automatic_queries_are_isolated_from_the_active_tool(adapter, plug
     assert "@Bot" not in topic and "Pat" not in topic
     assert "participant:demo:17" in context and req.prompt in context
     assert plugin.recalls[scope]["count"] == 1
-    await plugin.recall_current_memory(event, "GPU")
+    tool = req.func_tool.get_tool("recall_current_memory")
+    assert "get_group_message_history" in tool.description
+    result = await plugin.recall_current_memory(event, "  Alex GPU  ")
     assert len(requests) == 3
-    assert requests[-1]["include"] == {"entities": None}
-    assert "prefer_observations" not in requests[-1]
+    assert requests[-1]["query"] == "Alex GPU"
+    assert requests[-1]["include"] == {
+        "entities": None,
+        "source_facts": {"max_tokens": 1},
+    }
+    assert requests[-1]["prefer_observations"] is True
+    assert "无新增" in result and "Fact" not in result
 
 
 @pytest.mark.parametrize("slow_branch", ["topic", "context"])
@@ -1105,7 +1116,7 @@ async def test_parallel_recall_keeps_fast_results_at_shared_deadline(
     both = asyncio.Event()
     started = set()
 
-    async def recall(bank, query, tokens, *, automatic):
+    async def recall(bank, query, tokens):
         branch = "context" if "participant:demo:17" in query else "topic"
         started.add(branch)
         if len(started) == 2:
@@ -1276,6 +1287,7 @@ async def test_real_memory_search_tool_is_scoped_bounded_and_not_recaptured(
     )
     await plugin.place_recall_last(event, run)
     tool = req.func_tool.get_tool("recall_current_memory")
+    assert "get_group_message_history" not in tool.description
     result = [
         value
         async for value in FunctionToolExecutor.execute(
@@ -1285,7 +1297,8 @@ async def test_real_memory_search_tool_is_scoped_bounded_and_not_recaptured(
     assert "Private tool-only historical result" in str(result)
     assert plugin.client.recall.await_args.args[0] == plugin.store.bank_id("allowed")
     assert req.extra_user_content_parts[-1].text == automatic
-    await plugin.recall_current_memory(event, "Second lookup")
+    duplicate = await plugin.recall_current_memory(event, "Second lookup")
+    assert "无新增" in duplicate and "Private tool-only" not in duplicate
     before = plugin.client.recall.await_count
     assert "limit" in await plugin.recall_current_memory(event, "Third lookup")
     assert plugin.client.recall.await_count == before
@@ -1302,6 +1315,75 @@ async def test_real_memory_search_tool_is_scoped_bounded_and_not_recaptured(
     )
     material = json.dumps(await plugin.store.pending("allowed"))
     assert "Private tool-only historical result" not in material
+
+
+async def test_active_search_returns_only_new_material_within_each_turn(
+    adapter, plugin
+):
+    from connector.summary import DEFAULT_SUMMARY_PROMPT
+
+    plugin.config.update(summary_enabled=True, recall_top_k=1)
+    plugin.summaries.read = AsyncMock(
+        return_value={
+            "source_query": DEFAULT_SUMMARY_PROMPT,
+            "content": "Saved status",
+        }
+    )
+    observation = {"id": "o", "text": "Checked decision", "source_fact_ids": ["s"]}
+    deferred = {"id": "d", "text": "Next milestone"}
+    plugin.client.recall.return_value = [observation, deferred]
+    event = Event()
+    req = adapter.ProviderRequest(prompt="Decision?")
+    await plugin.prepare_request(event, req)
+    auto = req.extra_user_content_parts[-1].text
+    assert "Saved status" in auto and "Checked decision" in auto
+    assert "Next milestone" not in auto
+
+    plugin.client.recall.return_value = [
+        {"id": "s", "text": "Original evidence"},
+        {"id": "o", "text": "Reworded decision"},
+        {"id": "new-id", "text": "Checked decision"},
+        deferred,
+    ]
+    out = await plugin.recall_current_memory(event, "Next milestone")
+    assert "Next milestone" in out and "本轮已提供" in out
+    assert all(
+        s not in out
+        for s in (
+            "Saved status",
+            "Original evidence",
+            "Reworded decision",
+            "Checked decision",
+        )
+    )
+    assert plugin.summaries.read.await_count == 1
+    other = adapter.ProviderRequest(prompt="Next turn")
+    await plugin.prepare_request(Event(message_id="next"), other)
+    assert "Original evidence" in other.extra_user_content_parts[-1].text
+    assert "Saved status" in other.extra_user_content_parts[-1].text
+
+
+async def test_parallel_tools_can_recover_missing_summary_only_once(adapter, plugin):
+    from connector.summary import DEFAULT_SUMMARY_PROMPT
+
+    plugin.config["summary_enabled"] = True
+    plugin.summaries.read = AsyncMock(return_value=None)
+    event = Event()
+    await plugin.prepare_request(
+        event, adapter.ProviderRequest(prompt="Earlier decision?")
+    )
+    plugin.summaries.read.return_value = {
+        "source_query": DEFAULT_SUMMARY_PROMPT,
+        "content": "Recovered summary",
+    }
+    plugin.client.recall.return_value = [{"id": "extra", "text": "New evidence"}]
+    outputs = await asyncio.gather(
+        plugin.recall_current_memory(event, "Project status"),
+        plugin.recall_current_memory(event, "Latest decision"),
+    )
+    assert sum("Recovered summary" in item for item in outputs) == 1
+    assert sum("New evidence" in item for item in outputs) == 1
+    assert sum("无新增" in item for item in outputs) == 1
 
 
 async def test_tool_has_own_timeout_and_respects_feature_switch(adapter, plugin):
@@ -1331,8 +1413,7 @@ async def test_concurrent_group_prefetches_preserve_bank_and_participant(
     )
     gates = {}
 
-    async def recall(bank, query, tokens, *, automatic):
-        assert automatic
+    async def recall(bank, query, tokens):
         gate = gates.setdefault(bank, asyncio.Event())
         await gate.wait()
         return [{"text": "Result for " + query}]

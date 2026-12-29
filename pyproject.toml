@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-plugin-hindsight-connector"
-version = "0.3.2"
+version = "0.3.3"
 description = "UMO-isolated, opt-in Hindsight memory for AstrBot"
 requires-python = ">=3.12"
 dependencies = ["httpx>=0.28,<1", "aiosqlite>=0.21,<1", "Pillow>=11,<13", "jieba>=0.42.1,<1"]

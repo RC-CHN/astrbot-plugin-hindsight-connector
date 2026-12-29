@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import dataclass, field
 
 from .identity import speaker_label
 from .material import text_parts, unwrap_prompt
@@ -208,7 +209,17 @@ def recall_query(prompt, contexts, extra_parts, source, template="") -> str:
     return query.encode()[:1200].decode("utf-8", errors="ignore")
 
 
-def pack_memories(results, summary="", *, top_k=5, limit=4800):
+@dataclass
+class ShownMemories:
+    """Remember only complete items delivered within one agent turn."""
+
+    statements: set[tuple[str, str | None, str | None]] = field(default_factory=set)
+    selected_ids: set[str] = field(default_factory=set)
+    source_ids: set[str] = field(default_factory=set)
+    summary: bool = False
+
+
+def pack_memories(results, summary="", *, top_k=5, limit=4800, shown=None):
     """Fit whole facts with bounded provenance; never cut a fact mid-statement.
 
     Args:
@@ -216,14 +227,16 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
         summary: Already bounded saved summary, including freshness metadata.
         top_k: Maximum number of selected facts.
         limit: Shared character budget for facts and summary.
+        shown: Optional turn-local record of delivered items, updated in place.
 
     Returns:
         Body, number of selected facts and number omitted for size.
     """
-    summary = summary if len(summary) <= limit else ""
+    if shown is None:
+        shown = ShownMemories()
+    summary = summary if not shown.summary and len(summary) <= limit else ""
     remaining = limit - len(summary) - (2 if summary else 0)
-    blocks, seen, omitted = [], set(), 0
-    selected_ids, covered_ids = set(), set()
+    blocks, omitted = [], 0
     for result in results:
         if not isinstance(result, dict):
             continue
@@ -249,9 +262,8 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
             provenance.get("participant_id"),
             provenance.get("assistant_participant_id"),
         )
-        if identity in seen:
+        if identity in shown.statements:
             continue
-        seen.add(identity)
         # An observation and its original fact can arrive via different queries.
         # Only suppress a duplicate when its counterpart actually fits the prompt.
         item_id = result.get("id")
@@ -262,8 +274,9 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
             else set()
         )
         if (
-            isinstance(item_id, str) and item_id in covered_ids
-        ) or source_ids & selected_ids:
+            isinstance(item_id, str)
+            and (item_id in shown.selected_ids or item_id in shown.source_ids)
+        ) or source_ids & shown.selected_ids:
             continue
         header = (
             "[Memory provenance: "
@@ -278,11 +291,14 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
             omitted += 1
             continue
         blocks.append(block)
+        shown.statements.add(identity)
         if isinstance(item_id, str) and item_id:
-            selected_ids.add(item_id)
-        covered_ids.update(source_ids)
+            shown.selected_ids.add(item_id)
+        shown.source_ids.update(source_ids)
         remaining -= cost
         if len(blocks) >= top_k:
             break
     body = "\n\n".join(part for part in ("\n\n".join(blocks), summary) if part)
+    if summary:
+        shown.summary = True
     return body, len(blocks), omitted

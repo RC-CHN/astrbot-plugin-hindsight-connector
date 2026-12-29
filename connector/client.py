@@ -383,8 +383,6 @@ class HindsightClient:
         bank_id: str,
         query: str,
         max_tokens: int = 1200,
-        *,
-        automatic: bool = False,
     ):
         """Recall existing memories without creating banks on read.
 
@@ -392,7 +390,6 @@ class HindsightClient:
             bank_id: Current UMO's bank.
             query: Bounded current input.
             max_tokens: Server-side result budget.
-            automatic: Include source IDs for cross-query deduplication.
 
         Returns:
             Recall results, or an empty list for a bank not created yet.
@@ -401,12 +398,10 @@ class HindsightClient:
             "query": query,
             "budget": "low",
             "max_tokens": max_tokens,
-            "include": {"entities": None},
-        }
-        if automatic:
-            body["prefer_observations"] = True
+            "prefer_observations": True,
             # A minimal content budget still returns the observation's source IDs.
-            body["include"]["source_facts"] = {"max_tokens": 1}
+            "include": {"entities": None, "source_facts": {"max_tokens": 1}},
+        }
         try:
             data = await self.request(
                 "POST",
