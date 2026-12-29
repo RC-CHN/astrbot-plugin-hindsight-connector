@@ -27,7 +27,7 @@
   "idle_minutes": {
     "description": "空闲提交时间（分钟）",
     "type": "int",
-    "default": 30,
+    "default": 15,
     "hint": "从最后一轮完成时计时；Agent 运行期间暂停合批。1～1440。"
   },
   "batch_chars": {
@@ -51,8 +51,20 @@
   "recall_timeout_seconds": {
     "description": "召回超时（秒）",
     "type": "float",
-    "default": 2.0,
-    "hint": "0.1～15。超时或失败时继续正常聊天。"
+    "default": 4.0,
+    "hint": "0.1～15。从请求准备阶段启动预取时计时；与后续请求钩子并行，在 LLM 请求发出前等待剩余时间。超时或失败时继续聊天，摘要可独立回退。"
+  },
+  "recall_tool": {
+    "description": "提供当前会话记忆检索工具",
+    "type": "bool",
+    "default": true,
+    "hint": "自动召回不足时，模型可按需查询当前 UMO 的记忆。每轮最多两次，不能指定其他会话；结果不进入插件的记忆采集。"
+  },
+  "recall_tool_timeout_seconds": {
+    "description": "按需记忆检索超时（秒）",
+    "type": "float",
+    "default": 8.0,
+    "hint": "0.1～15。仅实际调用检索工具时等待，不增加普通轮的自动召回上限。"
   },
   "render_images": {
     "description": "查看指令使用卡片图片",

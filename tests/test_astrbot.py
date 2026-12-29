@@ -87,7 +87,7 @@ async def plugin(adapter, tmp_path, monkeypatch):
 
 
 async def test_request_local_tool_and_temporary_recall(adapter, plugin):
-    from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+    from astrbot.core.agent.message import Message, dump_messages
 
     tools = adapter.ToolSet()
     event = Event()
@@ -109,7 +109,7 @@ async def test_request_local_tool_and_temporary_recall(adapter, plugin):
     }
     memory = req.extra_user_content_parts[0]
     assert memory._no_save and "Prefers Python" in memory.text
-    dumped = dump_messages_with_checkpoints(
+    dumped = dump_messages(
         [
             Message(
                 role="user", content=[adapter.TextPart(text="What language?"), memory]
@@ -136,7 +136,7 @@ async def test_real_tool_executor_marks_flush_and_final_response_is_retained(
 ):
     from astrbot.core.agent.message import Message
     from astrbot.core.agent.run_context import ContextWrapper
-    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 
     event = Event()
     req = adapter.ProviderRequest(
@@ -298,14 +298,16 @@ def test_standard_metadata_and_plugin_registration(adapter):
     assert schema["api_key"]["secret"] is True
     assert schema["umo_whitelist"]["default"] == []
     assert schema["batch_rounds"]["default"] == 15
-    assert schema["idle_minutes"]["default"] == 30
+    assert schema["idle_minutes"]["default"] == 15
+    assert schema["recall_timeout_seconds"]["default"] == 4
+    assert schema["recall_tool"]["default"] is True
     assert schema["batch_chars"]["default"] == 6000
 
 
 async def test_cache_prefix_stays_intact_and_recall_follows_media(adapter, plugin):
     from copy import deepcopy
 
-    from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+    from astrbot.core.agent.message import Message, dump_messages
 
     old_history = [
         {"role": "user", "content": "Earlier request\n" * 500},
@@ -331,7 +333,7 @@ async def test_cache_prefix_stays_intact_and_recall_follows_media(adapter, plugi
     assert run.messages[-1].content[-1].text.startswith("<hindsight_memory>")
     assert run.messages[-1].content[-2].type == "image_url"
     before_save = [part.model_dump() for part in run.messages[-1].content]
-    saved = dump_messages_with_checkpoints(run.messages)
+    saved = dump_messages(run.messages)
     # Only the new trailing recall is removed. Every older message and every
     # content part before that boundary retain their exact model representation.
     assert saved[:-1] == [message.model_dump() for message in run.messages[:-1]]
@@ -805,7 +807,7 @@ async def test_invalid_source_time_stays_unknown_and_invalid_timezone_falls_back
 async def test_group_recall_and_material_preserve_speaker_without_changing_cache_prefix(
     adapter, plugin
 ):
-    from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+    from astrbot.core.agent.message import Message, dump_messages
 
     scope = "demo:GroupMessage:room"
     plugin.config["umo_whitelist"].append(scope)
@@ -861,9 +863,7 @@ async def test_group_recall_and_material_preserve_speaker_without_changing_cache
         and "chat_type=group" in item["content"]
     )
     assert "Additional model-visible context" in item["content"]
-    assert "hindsight_memory" not in json.dumps(
-        dump_messages_with_checkpoints(run.messages)
-    )
+    assert "hindsight_memory" not in json.dumps(dump_messages(run.messages))
 
 
 async def test_astrbot_generated_group_history_and_quotes_do_not_gain_hidden_account_ids(
@@ -966,7 +966,7 @@ async def test_reload_does_not_capture_a_previous_instances_inflight_turn(
 async def test_saved_summary_uses_same_temporary_tail_and_never_changes_prefix(
     adapter, plugin
 ):
-    from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
+    from astrbot.core.agent.message import Message, dump_messages
 
     from connector.summary import DEFAULT_SUMMARY_PROMPT
 
@@ -1005,7 +1005,7 @@ async def test_saved_summary_uses_same_temporary_tail_and_never_changes_prefix(
     ]
     await plugin.place_recall_last(event, SimpleNamespace(messages=messages))
     assert messages[-1].content[-1] is memory
-    dumped = json.dumps(dump_messages_with_checkpoints(messages))
+    dumped = json.dumps(dump_messages(messages))
     assert "Saved session summary" not in dumped and "hindsight_memory" not in dumped
     await plugin.prepare_request(event, req)
     assert plugin.summaries.read.await_count == 1
@@ -1019,6 +1019,277 @@ async def test_summary_failure_does_not_discard_fact_recall(adapter, plugin):
     await plugin.prepare_request(Event(), req)
     assert "Prefers Python" in req.extra_user_content_parts[-1].text
     assert not plugin.recalls["allowed"]["summary"]
+
+
+async def test_prefetch_overlaps_other_hooks_and_uses_one_read(adapter, plugin):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def recall(*args):
+        entered.set()
+        await release.wait()
+        return [{"text": "Ready before the final hook"}]
+
+    plugin.client.recall = AsyncMock(side_effect=recall)
+    event, req = (
+        Event(),
+        adapter.ProviderRequest(prompt="A specific new project question"),
+    )
+    await plugin.prefetch_recall(event, req)
+    await asyncio.wait_for(entered.wait(), 0.2)
+    # This represents another asynchronous request-preparation hook.
+    release.set()
+    await asyncio.sleep(0)
+    await plugin.prepare_request(event, req)
+    assert plugin.client.recall.await_count == 1
+    assert "Ready before" in req.extra_user_content_parts[-1].text
+
+
+async def test_prefetch_deadline_does_not_restart_at_final_hook(adapter, plugin):
+    import time
+
+    async def slow(*args):
+        await asyncio.sleep(1)
+
+    plugin.client.recall = AsyncMock(side_effect=slow)
+    plugin.config["recall_timeout_seconds"] = 0.08
+    event, req = (
+        Event(),
+        adapter.ProviderRequest(prompt="A specific original project question"),
+    )
+    started = time.monotonic()
+    await plugin.prefetch_recall(event, req)
+    await asyncio.sleep(0.05)
+    late_started = time.monotonic()
+    await plugin.prepare_request(event, req)
+    assert time.monotonic() - late_started < 0.065
+    assert time.monotonic() - started < 0.14
+    assert plugin.recalls["allowed"]["sources"]["facts"]["status"] == "超时"
+    assert req.extra_user_content_parts == []
+
+
+async def test_changed_query_discards_prefetch_and_keeps_original_deadline(
+    adapter, plugin
+):
+    async def slow(*args):
+        await asyncio.sleep(1)
+        return [{"text": args[1]}]
+
+    plugin.client.recall = AsyncMock(side_effect=slow)
+    plugin.config["recall_timeout_seconds"] = 0.08
+    event, req = Event(), adapter.ProviderRequest(prompt="Original project question")
+    await plugin.prefetch_recall(event, req)
+    first = event.get_extra(adapter.RECALL_KEY)
+    await asyncio.sleep(0.05)
+    req.prompt = "A completely different project question"
+    await plugin.prepare_request(event, req)
+    replacement = event.get_extra(adapter.RECALL_KEY)
+    assert replacement.deadline == first.deadline and first.task.cancelled()
+    assert replacement.query == req.prompt
+    assert not req.extra_user_content_parts
+    assert plugin.client.recall.await_count == 2
+
+
+async def test_summary_fallback_exposes_fact_timeout_in_card(adapter, plugin):
+    from astrbot_plugin_hindsight_connector.connector.summary import (
+        DEFAULT_SUMMARY_PROMPT,
+    )
+
+    async def slow(*args):
+        await asyncio.sleep(1)
+
+    plugin.config.update(summary_enabled=True, recall_timeout_seconds=0.01)
+    plugin.client.recall = AsyncMock(side_effect=slow)
+    plugin.summaries.read = AsyncMock(
+        return_value={
+            "source_query": DEFAULT_SUMMARY_PROMPT,
+            "content": "Useful saved summary",
+        }
+    )
+    await plugin.prepare_request(
+        Event(), adapter.ProviderRequest(prompt="A historical question")
+    )
+    snapshot = plugin.recalls["allowed"]
+    assert snapshot["sources"]["facts"]["status"] == "超时"
+    assert snapshot["sources"]["summary"]["status"] == "命中"
+    assert "仅摘要注入" in snapshot["status"]
+    card = await plugin._inspection_card("allowed", "recall", "")
+    assert "普通召回：超时" in card.sections[1]["text"]
+
+
+async def test_disable_and_reenable_cancels_unadopted_prefetch(adapter, plugin):
+    entered = asyncio.Event()
+
+    async def slow(*args):
+        entered.set()
+        await asyncio.sleep(1)
+
+    plugin.client.recall = AsyncMock(side_effect=slow)
+    event, req = Event(), adapter.ProviderRequest(prompt="Question before disabling")
+    await plugin.prefetch_recall(event, req)
+    await entered.wait()
+    await anext(plugin.memory_command(Event(message_id="off"), "disable"))
+    await anext(plugin.memory_command(Event(message_id="on"), "enable"))
+    await plugin.prepare_request(event, req)
+    assert event.get_extra(adapter.EVENT_KEY) is None
+    assert req.extra_user_content_parts == [] and req.func_tool is None
+    assert plugin.client.recall.await_count == 1
+
+
+async def test_shutdown_cancels_prefetch_and_preserves_durable_increment(
+    adapter, plugin
+):
+    entered = asyncio.Event()
+
+    async def slow(*args):
+        entered.set()
+        await asyncio.sleep(1)
+
+    plugin.client.recall = AsyncMock(side_effect=slow)
+    await plugin.store.record(
+        "allowed", "saved", "", [("saved", "Durable previous answer")], 10, 1
+    )
+    event = Event()
+    await plugin.prefetch_recall(
+        event, adapter.ProviderRequest(prompt="An unfinished request")
+    )
+    await entered.wait()
+    path = plugin.store.path
+    await plugin.terminate()
+    assert event.get_extra(adapter.RECALL_KEY).task.cancelled()
+    assert not plugin.recall_tasks
+    # Reopen so the fixture's final cleanup can run and inspect durable state.
+    plugin.store = adapter.MemoryStore(path)
+    await plugin.store.open()
+    assert (await plugin.store.status("allowed"))["rounds"] == 1
+
+
+async def test_real_memory_search_tool_is_scoped_bounded_and_not_recaptured(
+    adapter, plugin
+):
+    from astrbot.core.agent.message import Message
+    from astrbot.core.agent.run_context import ContextWrapper
+    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+
+    event = Event()
+    req = adapter.ProviderRequest(prompt="What did we decide about the project?")
+    await plugin.prepare_request(event, req)
+    automatic = req.extra_user_content_parts[-1].text
+    plugin.client.recall.return_value = [
+        {"text": "Private tool-only historical result"}
+    ]
+    run = ContextWrapper(
+        context=SimpleNamespace(event=event),
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    adapter.TextPart(text=req.prompt),
+                    *req.extra_user_content_parts,
+                ],
+            )
+        ],
+    )
+    await plugin.place_recall_last(event, run)
+    tool = req.func_tool.get_tool("recall_current_memory")
+    result = [
+        value
+        async for value in FunctionToolExecutor.execute(
+            tool, run, query="Specific previous project decision"
+        )
+    ]
+    assert "Private tool-only historical result" in str(result)
+    assert plugin.client.recall.await_args.args[0] == plugin.store.bank_id("allowed")
+    assert req.extra_user_content_parts[-1].text == automatic
+    await plugin.recall_current_memory(event, "Second lookup")
+    before = plugin.client.recall.await_count
+    assert "limit" in await plugin.recall_current_memory(event, "Third lookup")
+    assert plugin.client.recall.await_count == before
+    other = Event("allowed", "different-event")
+    other.set_extra(adapter.EVENT_KEY, event.get_extra(adapter.EVENT_KEY))
+    assert "unavailable" in await plugin.recall_current_memory(other, "Hijacked scope")
+    run.messages.append(
+        Message(role="tool", content=str(result), tool_call_id="lookup")
+    )
+    answer = "The previous decision was found."
+    run.messages.append(Message(role="assistant", content=answer))
+    await plugin.finish_turn(
+        event, run, adapter.LLMResponse(role="assistant", completion_text=answer)
+    )
+    material = json.dumps(await plugin.store.pending("allowed"))
+    assert "Private tool-only historical result" not in material
+
+
+async def test_tool_has_own_timeout_and_respects_feature_switch(adapter, plugin):
+    async def slow(*args):
+        await asyncio.sleep(1)
+
+    event, req = Event(), adapter.ProviderRequest(prompt="A prior project decision")
+    await plugin.prepare_request(event, req)
+    plugin.client.recall = AsyncMock(side_effect=slow)
+    plugin.config["recall_tool_timeout_seconds"] = 0.01
+    result = await plugin.recall_current_memory(event, "A specific lookup")
+    assert "facts=超时" in result
+    assert "No memory was returned" in result
+    assert "nonempty" in await plugin.recall_current_memory(event, " ")
+    plugin.config["recall_tool"] = False
+    assert "unavailable" in await plugin.recall_current_memory(event, "Disabled lookup")
+    new_req = adapter.ProviderRequest(prompt="A new question")
+    await plugin.prepare_request(Event(message_id="new"), new_req)
+    assert new_req.func_tool.get_tool("recall_current_memory") is None
+
+
+async def test_concurrent_group_prefetches_preserve_bank_and_participant(
+    adapter, plugin
+):
+    plugin.config["umo_whitelist"].extend(
+        ["demo:GroupMessage:a", "demo:GroupMessage:b"]
+    )
+    gates = {}
+
+    async def recall(bank, query, tokens):
+        gate = gates.setdefault(bank, asyncio.Event())
+        await gate.wait()
+        return [{"text": "Result for " + query}]
+
+    plugin.client.recall = AsyncMock(side_effect=recall)
+    pairs = []
+    for room, account in (("a", "17"), ("b", "28")):
+        event = Event("demo:GroupMessage:" + room)
+        event.message_obj.sender = SimpleNamespace(user_id=account, nickname="Sam")
+        req = adapter.ProviderRequest(prompt="What did I decide about my project?")
+        await plugin.prefetch_recall(event, req)
+        pairs.append((event, req, account))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    for gate in gates.values():
+        gate.set()
+    await asyncio.gather(
+        *(plugin.prepare_request(event, req) for event, req, _ in pairs)
+    )
+    for _event, req, account in pairs:
+        memory = req.extra_user_content_parts[-1].text
+        assert "participant:demo:" + account in memory
+        assert "participant:demo:" + ("28" if account == "17" else "17") not in memory
+
+
+async def test_followup_uses_real_group_records_not_time_identity_boilerplate(
+    adapter, plugin, astrbot_group_request
+):
+    scope = "demo:GroupMessage:room"
+    plugin.config["umo_whitelist"].append(scope)
+    event, req = await astrbot_group_request(
+        scope,
+        "28",
+        "Sam",
+        "那他的项目呢？",
+        history=[("17", "Alex", "星河项目需要测试"), ("17", "Alex", "星河测试已完成")],
+    )
+    await plugin.prepare_request(event, req)
+    query = plugin.client.recall.await_args.args[1]
+    assert "星河测试已完成" in query and "Alex" in query
+    assert "participant:demo:28" in query and "participant:demo:17" not in query
+    assert "User ID:" not in query and "Current datetime:" not in query
+    assert "BEGIN CONTEXT" not in query and "</system_reminder>" not in query
 
 
 async def test_edited_prompt_does_not_inject_previous_summary(adapter, plugin):

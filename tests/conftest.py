@@ -48,10 +48,8 @@ def astrbot_group_request(adapter):
     from types import SimpleNamespace
 
     from astrbot.builtin_stars.astrbot.group_chat_context import GroupChatContext
-    from astrbot.core.astr_main_agent import (
-        _append_system_reminders,
-        _process_quote_message,
-    )
+    from astrbot.core.agent_input import append_system_reminders
+    from astrbot.core.agent_media import append_quoted_content
     from astrbot.core.message.components import Plain, Reply
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import (
@@ -119,8 +117,8 @@ def astrbot_group_request(adapter):
             )
         await group.handle_message(event)
         req = adapter.ProviderRequest(prompt=text, system_prompt="Stable system prompt")
-        await _process_quote_message(event, req, "", SimpleNamespace())
-        _append_system_reminders(
+        await append_quoted_content(event, req, "", SimpleNamespace())
+        append_system_reminders(
             event,
             req,
             {

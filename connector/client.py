@@ -382,7 +382,14 @@ class HindsightClient:
             data = await self.request(
                 "POST",
                 f"/v1/default/banks/{quote(bank_id, safe='')}/memories/recall",
-                {"query": query, "budget": "low", "max_tokens": max_tokens},
+                {
+                    "query": query,
+                    "budget": "low",
+                    "max_tokens": max_tokens,
+                    # The injection uses fact text/provenance, not the separate
+                    # entity-state map. Avoid its extra database reads.
+                    "include": {"entities": None},
+                },
             )
         except HindsightError as exc:
             if exc.status == 404:

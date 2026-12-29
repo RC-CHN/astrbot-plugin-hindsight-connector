@@ -28,7 +28,7 @@ class OutboxWorker:
             active=self.active(),
             now=now,
             rounds=int(self.config.get("batch_rounds", 15)),
-            idle_seconds=float(self.config.get("idle_minutes", 30)) * 60,
+            idle_seconds=float(self.config.get("idle_minutes", 15)) * 60,
             chars=int(self.config.get("batch_chars", 6000)),
         )
         if self.client is None:
