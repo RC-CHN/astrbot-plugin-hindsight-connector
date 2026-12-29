@@ -367,29 +367,40 @@ class HindsightClient:
                 )
         self.known_banks.add(bank_id)
 
-    async def recall(self, bank_id: str, query: str, max_tokens: int = 1200):
+    async def recall(
+        self,
+        bank_id: str,
+        query: str,
+        max_tokens: int = 1200,
+        *,
+        automatic: bool = False,
+    ):
         """Recall existing memories without creating banks on read.
 
         Args:
             bank_id: Current UMO's bank.
             query: Bounded current input.
             max_tokens: Server-side result budget.
+            automatic: Include source IDs for cross-query deduplication.
 
         Returns:
             Recall results, or an empty list for a bank not created yet.
         """
+        body = {
+            "query": query,
+            "budget": "low",
+            "max_tokens": max_tokens,
+            "include": {"entities": None},
+        }
+        if automatic:
+            body["prefer_observations"] = True
+            # A minimal content budget still returns the observation's source IDs.
+            body["include"]["source_facts"] = {"max_tokens": 1}
         try:
             data = await self.request(
                 "POST",
                 f"/v1/default/banks/{quote(bank_id, safe='')}/memories/recall",
-                {
-                    "query": query,
-                    "budget": "low",
-                    "max_tokens": max_tokens,
-                    # The injection uses fact text/provenance, not the separate
-                    # entity-state map. Avoid its extra database reads.
-                    "include": {"entities": None},
-                },
+                body,
             )
         except HindsightError as exc:
             if exc.status == 404:

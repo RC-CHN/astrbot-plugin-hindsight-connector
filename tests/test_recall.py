@@ -2,7 +2,28 @@
 
 import pytest
 
-from connector.recall import pack_memories, recall_query
+from connector.recall import merge_recall, pack_memories, recall_query
+
+
+def test_pinned_topics_fusion_and_source_dedup_follow_actual_packing():
+    primary = [{"id": k, "text": k} for k in ("A", "B", "C", "D", "E", "F")]
+    primary[0].update(type="observation", source_fact_ids=["old"])
+    context = [
+        {"id": "old", "text": "repeated evidence"},
+        {"id": "F", "text": "F"},
+        {"id": "F", "text": "F"},
+        {"id": "G", "text": "G"},
+    ]
+    merged = merge_recall(primary, context)
+    body, count, _ = pack_memories(merged)
+    assert count == 5
+    assert body.endswith("A\n\nB\n\nC\n\nF\n\nD")
+    assert "repeated evidence" not in body
+    body, count, _ = pack_memories(
+        [dict(primary[0], text="x" * 200), context[0]], limit=80
+    )
+    assert count == 1 and body == "repeated evidence"
+    assert pack_memories([context[0], primary[0]])[1] == 1
 
 
 def test_follow_up_uses_visible_roles_and_preserves_group_subjects():

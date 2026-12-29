@@ -1044,6 +1044,88 @@ async def test_prefetch_overlaps_other_hooks_and_uses_one_read(adapter, plugin):
     assert "Ready before" in req.extra_user_content_parts[-1].text
 
 
+async def test_automatic_queries_are_isolated_from_the_active_tool(adapter, plugin):
+    import httpx
+
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"results": [{"id": "one", "text": "Fact"}]})
+
+    plugin.client = adapter.HindsightClient(
+        "https://memory.example", "test", httpx.MockTransport(respond)
+    )
+    scope = "demo:GroupMessage:room"
+    plugin.config["umo_whitelist"].append(scope)
+    event = Event(scope)
+    event.message_obj.sender = SimpleNamespace(user_id="17", nickname="Sam")
+    event.message_obj.self_id = "35"
+    event.message_obj.message = [
+        adapter.At(qq="35", name="Bot"),
+        adapter.At(qq="28", name="Alex"),
+    ]
+    req = adapter.ProviderRequest(
+        prompt="@Bot那@Alex呢？",
+        extra_user_content_parts=[
+            adapter.TextPart(
+                text="<Quoted Message>\n(Pat): GPU 的 CUDA 版本\n</Quoted Message>"
+            ),
+            adapter.TextPart(
+                text="<Quoted Message>\nSecret\n</Quoted Message>"
+            ).mark_as_temp(),
+        ],
+    )
+    await plugin.prefetch_recall(event, req)
+    await plugin.prepare_request(event, req)
+    assert len(requests) == 2
+    for body in requests:
+        assert body["prefer_observations"] is True
+        assert body["include"] == {"entities": None, "source_facts": {"max_tokens": 1}}
+        assert "Secret" not in body["query"]
+    topic = next(body["query"] for body in requests if body["query"].startswith("那"))
+    context = next(body["query"] for body in requests if body["query"] != topic)
+    assert topic.startswith("那@Alex呢？\n") and "CUDA" in topic
+    assert "@Bot" not in topic and "Pat" not in topic
+    assert "participant:demo:17" in context and req.prompt in context
+    assert plugin.recalls[scope]["count"] == 1
+    await plugin.recall_current_memory(event, "GPU")
+    assert len(requests) == 3
+    assert requests[-1]["include"] == {"entities": None}
+    assert "prefer_observations" not in requests[-1]
+
+
+@pytest.mark.parametrize("slow_branch", ["topic", "context"])
+async def test_parallel_recall_keeps_fast_results_at_shared_deadline(
+    adapter, plugin, slow_branch
+):
+    both = asyncio.Event()
+    started = set()
+
+    async def recall(bank, query, tokens, *, automatic):
+        branch = "context" if "participant:demo:17" in query else "topic"
+        started.add(branch)
+        if len(started) == 2:
+            both.set()
+        await both.wait()
+        if branch == slow_branch:
+            await asyncio.sleep(5)
+        return [{"id": "ready", "text": "Fast evidence"}]
+
+    scope = "demo:GroupMessage:room"
+    plugin.config["umo_whitelist"].append(scope)
+    plugin.config["recall_timeout_seconds"] = 0.1
+    plugin.client.recall = recall
+    event = Event(scope)
+    event.message_obj.sender = SimpleNamespace(user_id="17", nickname="Sam")
+    req = adapter.ProviderRequest(prompt="Any prior decision?")
+    await plugin.prepare_request(event, req)
+    info = plugin.recalls[scope]["sources"]["facts"]
+    assert info[slow_branch]["status"] == "超时"
+    assert info["status"] == "命中"
+    assert "Fast evidence" in req.extra_user_content_parts[-1].text
+
+
 async def test_prefetch_deadline_does_not_restart_at_final_hook(adapter, plugin):
     import time
 
@@ -1246,7 +1328,8 @@ async def test_concurrent_group_prefetches_preserve_bank_and_participant(
     )
     gates = {}
 
-    async def recall(bank, query, tokens):
+    async def recall(bank, query, tokens, *, automatic):
+        assert automatic
         gate = gates.setdefault(bank, asyncio.Event())
         await gate.wait()
         return [{"text": "Result for " + query}]

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import At
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import TextPart
@@ -29,7 +30,13 @@ from .connector.material import (
     compact_text,
     text_parts,
 )
-from .connector.recall import pack_memories, recall_query
+from .connector.recall import (
+    merge_recall,
+    pack_memories,
+    quoted_query,
+    recall_query,
+    topic_input,
+)
 from .connector.store import MemoryStore
 from .connector.summary import SummaryManager, summary_excerpt, summary_settings
 from .connector.worker import OutboxWorker
@@ -72,6 +79,7 @@ class RecallRun:
 
     owner: object
     query: str
+    topic: tuple[str, str] | None
     task: asyncio.Task
     started: float
     deadline: float
@@ -154,7 +162,14 @@ class HindsightConnector(Star):
                 )
             await asyncio.sleep(60)
 
-    async def _recall_material(self, umo: str, query: str, *, deadline=None):
+    async def _recall_material(
+        self,
+        umo: str,
+        query: str,
+        *,
+        topic: tuple[str, str] | None = None,
+        deadline=None,
+    ):
         """Read independent sources with explicit outcomes and one deadline."""
 
         deadline = (
@@ -183,20 +198,57 @@ class HindsightConnector(Star):
                 "elapsed_ms": round((time.monotonic() - started) * 1000),
             }
 
-        calls = [
-            bounded(
-                self.client.recall(
-                    self.store.bank_id(umo), query, self.config["recall_max_tokens"]
-                )
-            )
-        ]
+        bank = self.store.bank_id(umo)
+        tokens = self.config["recall_max_tokens"]
+
+        async def lookup(text, quote=""):
+            if quote:
+                try:
+                    text = await asyncio.to_thread(quoted_query, text, quote)
+                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                    self.logger.warning(
+                        "Quote extraction failed (%s); using the current question",
+                        type(exc).__name__,
+                    )
+            if topic is None:
+                results = await self.client.recall(bank, text, tokens)
+            else:
+                results = await self.client.recall(bank, text, tokens, automatic=True)
+            if not isinstance(results, list):
+                raise HindsightError(kind="invalid_response")
+            return results
+
+        calls = []
+        if topic and topic[0] and topic != (query, ""):
+            calls.append(bounded(lookup(*topic)))
+        calls.append(bounded(lookup(query)))
+        fact_count = len(calls)
         if self.summaries and self.summaries.wanted(umo):
             calls.append(bounded(self.summaries.read(umo)))
         values = await asyncio.gather(*calls)
-        facts, facts_info = values[0]
+        fact_reads = values[:fact_count]
+        facts = fact_reads[0][0] or []
+        if fact_count == 2:
+            facts = merge_recall(facts, fact_reads[1][0] or [])
+        statuses = {info["status"] for _, info in fact_reads}
+        if facts:
+            status = "命中"
+        elif "超时" in statuses:
+            status = "超时"
+        elif "失败" in statuses:
+            status = "失败"
+        else:
+            status = "未命中"
+        facts_info = {
+            "status": status,
+            "elapsed_ms": max(info["elapsed_ms"] for _, info in fact_reads),
+        }
+        if fact_count == 2:
+            facts_info["topic"] = fact_reads[0][1]
+            facts_info["context"] = fact_reads[1][1]
         model, summary_info = (
-            values[1]
-            if len(values) > 1
+            values[fact_count]
+            if len(values) > fact_count
             else (None, {"status": "关闭", "elapsed_ms": 0})
         )
         if model is not None and not isinstance(model, dict):
@@ -210,15 +262,9 @@ class HindsightConnector(Star):
             model = None
             summary_info["status"] = "规则不匹配"
         excerpt = summary_excerpt(model)
-        if facts_info["status"] == "成功":
-            if not isinstance(facts, list):
-                facts_info["status"] = "失败"
-                facts = []
-            else:
-                facts_info["status"] = "命中" if facts else "未命中"
         if summary_info["status"] == "成功":
             summary_info["status"] = "命中" if excerpt else "无摘要"
-        return facts or [], excerpt, {"facts": facts_info, "summary": summary_info}
+        return facts, excerpt, {"facts": facts_info, "summary": summary_info}
 
     def _start_recall(self, event, req):
         """Start an event-local read while subsequent request hooks prepare chat."""
@@ -237,19 +283,35 @@ class HindsightConnector(Star):
             else {}
         )
         template = str(config.get("provider_settings", {}).get("prompt_prefix") or "")
+        source = source_identity(umo, event.message_obj)
         query = recall_query(
             req.prompt,
             req.contexts,
             req.extra_user_content_parts,
-            source_identity(umo, event.message_obj),
+            source,
             template,
         )
         if not query:
             return None
+        topic = None
+        if source["chat_type"] in ("group", "private"):
+            self_mention = ""
+            for part in getattr(event.message_obj, "message", None) or []:
+                if isinstance(part, At) and str(part.qq) == source.get("assistant_id"):
+                    self_mention = "@" + (str(part.name or "").strip() or str(part.qq))
+                    break
+            topic = topic_input(
+                req.prompt, req.extra_user_content_parts, template, self_mention
+            )
         previous = event.get_extra(RECALL_KEY)
         if previous and previous.owner is self and previous.cancelled:
             return None
-        if previous and previous.owner is self and previous.query == query:
+        if (
+            previous
+            and previous.owner is self
+            and previous.query == query
+            and previous.topic == topic
+        ):
             return previous
         started = time.monotonic()
         deadline = (
@@ -261,12 +323,12 @@ class HindsightConnector(Star):
             started, deadline = previous.started, previous.deadline
             previous.task.cancel()
         task = asyncio.create_task(
-            self._recall_material(umo, query, deadline=deadline),
+            self._recall_material(umo, query, topic=topic, deadline=deadline),
             name="hindsight-recall",
         )
         self.recall_tasks.add(task)
         task.add_done_callback(self.recall_tasks.discard)
-        run = RecallRun(self, query, task, started, deadline)
+        run = RecallRun(self, query, topic, task, started, deadline)
         event.set_extra(RECALL_KEY, run)
         self.prefetch_events.add(event)
         return run
@@ -1060,16 +1122,25 @@ class HindsightConnector(Star):
                 ]
                 sources = snapshot.get("sources", {})
                 if sources:
+                    details = [
+                        (label, sources[name])
+                        for name, label in (
+                            ("facts", "普通召回"),
+                            ("summary", "已保存摘要"),
+                        )
+                    ]
+                    if "topic" in sources["facts"]:
+                        details[1:1] = [
+                            ("主题检索", sources["facts"]["topic"]),
+                            ("上下文检索", sources["facts"]["context"]),
+                        ]
                     card.sections.insert(
                         1,
                         {
                             "title": "记忆来源",
                             "text": "\n".join(
-                                f"{label}：{sources[name]['status']} · {sources[name]['elapsed_ms']} ms"
-                                for name, label in (
-                                    ("facts", "普通召回"),
-                                    ("summary", "已保存摘要"),
-                                )
+                                f"{label}：{info['status']} · {info['elapsed_ms']} ms"
+                                for label, info in details
                             )
                             + (
                                 f"\n{snapshot['omitted']} 条因完整条目超出预算而省略。"

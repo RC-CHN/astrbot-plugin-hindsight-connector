@@ -16,6 +16,107 @@ GROUP_HISTORY_HEADER = (
     "Belows are group chat context after your last reply:\n--- BEGIN CONTEXT---\n"
 )
 GROUP_HISTORY_FOOTER = "\n--- END CONTEXT ---\n</system_reminder>"
+QUOTE_TERMS = re.compile(
+    r"(?<![a-z0-9_])[a-z][a-z0-9_.+-]{1,20}|[0-9]{2,5}[a-zA-Z]{1,4}", re.I
+)
+QUOTE_STOP_WORDS = frozenset(
+    "的话 的确 这里 这么 大概 这种 那个 这个 他们 这是 还是 怎么 我们 其实 现在 "
+    "一个 真的 只能 一下 直接 然后 所以 之后 但是 可以 感觉 东西 上面 里面 你们 "
+    "这边 只要 当时 已经 因为 应该 确实 就是 说法 还有".split()
+)
+
+
+def topic_input(prompt, extra_parts, template, self_mention) -> tuple[str, str]:
+    """Prepare the current text and explicit quote without searching group chatter.
+
+    Args:
+        prompt: Prepared user request.
+        extra_parts: Model-visible content supplied by AstrBot.
+        template: Configured prompt template for this conversation.
+        self_mention: Bot mention verified against the event's account ID.
+
+    Returns:
+        Bounded question and quote, before CPU-bound keyword extraction.
+    """
+    current = unwrap_prompt(prompt or "", template).strip()
+    if self_mention and self_mention in current[:32]:
+        current = current.replace(self_mention, "", 1).strip()
+    question = current.encode()[:800].decode("utf-8", errors="ignore")
+    for part in text_parts(extra_parts):
+        if part.startswith("<Quoted Message>") and part.endswith("</Quoted Message>"):
+            body = part.removeprefix("<Quoted Message>").removesuffix(
+                "</Quoted Message>"
+            )
+            body = re.sub(r"^\([^)\n]{1,75}\):\s*", "", body.strip()).strip()
+            if self_mention:
+                body = body.replace(self_mention, "").strip()
+            if body and not body.startswith(
+                ("[Image", "[图片", "<image", "[Empty Text]")
+            ):
+                return question, body[:360]
+    return question, ""
+
+
+def quoted_query(question: str, quote: str) -> str:
+    """Add short lexical anchors from an explicit reply in a worker thread.
+
+    Args:
+        question: Current question without the bot mention.
+        quote: Bounded quoted text without the speaker frame.
+
+    Returns:
+        A query of at most 1200 UTF-8 bytes, prioritizing the question.
+    """
+    from jieba.analyse import extract_tags
+
+    tags = extract_tags(
+        quote, topK=12, allowPOS=("n", "ns", "nz", "nr", "nrt", "nt", "eng", "vn")
+    )
+    terms = dict.fromkeys(
+        word
+        for word in QUOTE_TERMS.findall(quote)[:4] + tags
+        if word.lower() not in QUOTE_STOP_WORDS
+        and word not in question
+        and len(word) > 1
+        and not word.isnumeric()
+    )
+    anchors = " ".join(list(terms)[:7]) or quote[:80]
+    return (question + "\n" + anchors).encode()[:1200].decode("utf-8", errors="ignore")
+
+
+def merge_recall(primary: list, contextual: list) -> list[dict]:
+    """Keep three topic hits first, then fuse remaining ranks within one bank.
+
+    Args:
+        primary: Results for the current topic.
+        contextual: Results for the original participant-aware query.
+
+    Returns:
+        Unique candidates in injection order. Tied scores favor the topic.
+    """
+    scores = {}
+    items = {}
+    pinned = []
+    for rows, weight in ((primary, 1.0), (contextual, 0.72)):
+        seen = set()
+        for rank, row in enumerate(rows):
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                continue
+            if not row["text"].strip():
+                continue
+            key = row.get("id")
+            if not isinstance(key, str) or not key:
+                # Missing IDs must never collapse facts about different speakers.
+                key = (weight, rank)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.setdefault(key, row)
+            scores[key] = scores.get(key, 0.0) + weight / (5 + rank)
+            if rows is primary and len(pinned) < 3:
+                pinned.append(key)
+    order = sorted(scores, key=scores.get, reverse=True)
+    return [items[key] for key in dict.fromkeys(pinned + order)]
 
 
 def _query_context_texts(content):
@@ -122,6 +223,7 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
     summary = summary if len(summary) <= limit else ""
     remaining = limit - len(summary) - (2 if summary else 0)
     blocks, seen, omitted = [], set(), 0
+    selected_ids, covered_ids = set(), set()
     for result in results:
         if not isinstance(result, dict):
             continue
@@ -150,6 +252,19 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
         if identity in seen:
             continue
         seen.add(identity)
+        # An observation and its original fact can arrive via different queries.
+        # Only suppress a duplicate when its counterpart actually fits the prompt.
+        item_id = result.get("id")
+        sources = result.get("source_fact_ids")
+        source_ids = (
+            {key for key in sources if isinstance(key, str) and key}
+            if isinstance(sources, list)
+            else set()
+        )
+        if (
+            isinstance(item_id, str) and item_id in covered_ids
+        ) or source_ids & selected_ids:
+            continue
         header = (
             "[Memory provenance: "
             + json.dumps(provenance, ensure_ascii=False, separators=(",", ":"))
@@ -163,6 +278,9 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800):
             omitted += 1
             continue
         blocks.append(block)
+        if isinstance(item_id, str) and item_id:
+            selected_ids.add(item_id)
+        covered_ids.update(source_ids)
         remaining -= cost
         if len(blocks) >= top_k:
             break
