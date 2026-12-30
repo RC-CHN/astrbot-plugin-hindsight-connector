@@ -7,6 +7,8 @@ const paths = {
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
   broom:
     "m20 3-9 9M9 10l5 5m-9-1c-1 3-2 4-3 5 4 2 9 3 13 1l-1-5-5-5-4 4ZM7 20l2-3M17 8h5M19.5 5.5v5",
+  person:
+    "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-1a7 7 0 0 1 7-7h2a7 7 0 0 1 7 7v1",
   users:
     "M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20c0-7 14-7 14 0M16 5a3 3 0 0 1 0 6M18 15q4 1 4 5",
   plus: "M12 5v14M5 12h14",
@@ -73,6 +75,10 @@ const empty = (title, info = "", pic = "notes") =>
   `<div class="empty"><img src="./seio/${pic}.png" alt=""><b>${esc(
     title,
   )}</b>${esc(info)}</div>`;
+const skeleton = (count = 3) =>
+  `<div class="skeleton" aria-label="读取中" role="status">${"<i></i>".repeat(
+    count,
+  )}</div>`;
 const loading = '<div class="empty"><span class="spinner"></span>读取中…</div>';
 const action = (label, doit, cl = "link", attrs = "") =>
   `<button type="button" data-do="${doit}" class="${cl}" ${attrs}>${label}</button>`;
@@ -131,6 +137,8 @@ async function fill(target, fn) {
   const id = String(++serial),
     at = version;
   el.dataset.call = id;
+  el.setAttribute("aria-busy", "true");
+  el.classList.remove("resolved");
   try {
     const content = await fn();
     if (el.isConnected && el.dataset.call === id && at === version)
@@ -138,6 +146,11 @@ async function fill(target, fn) {
   } catch (err) {
     if (el.isConnected && el.dataset.call === id && at === version)
       el.innerHTML = tooltip(info(err));
+  } finally {
+    if (el.isConnected && el.dataset.call === id) {
+      el.removeAttribute("aria-busy");
+      el.classList.add("resolved");
+    }
   }
 }
 function ask(t, detail) {
@@ -435,21 +448,22 @@ function progress(label, actual, max) {
   )}%"></i></div>`;
 }
 function dashboard() {
-  app.innerHTML = `<div class="stack"><div id="stats" class="metrics"></div>
-  <div class="grid">${paper(loading, "trend")}${paper(
-    loading,
+  app.innerHTML = `<div class="stack"><div id="stats" class="metrics">${skeleton(
+    4,
+  )}</div>
+  <div class="grid">${paper(skeleton(), "trend")}${paper(
+    skeleton(),
     "distribution",
   )}</div>
   <div class="grid">${paper(
     `<div class="between">${title("最近记忆")}${action(
       "浏览全部" + ico("next"),
       "filter",
-    )}</div><div id="latest">${loading}</div>`,
+    )}</div><div id="latest">${skeleton(5)}</div>`,
   )}
-  <div class="stack"><aside id="summary" class="note">${loading}</aside>${paper(
-    loading,
-    "queue",
-  )}</div></div></div>`;
+  <div class="stack"><aside id="summary" class="note">${skeleton(
+    2,
+  )}</aside>${paper(skeleton(), "queue")}</div></div></div>`;
   const data = api("overview");
   fill("#stats", async () => stats(await data));
   fill("#distribution", async () => ring(await data));
@@ -504,10 +518,11 @@ function dashboard() {
 function browser() {
   const { query, kind, entity, label } = browse;
   const kinds = { "": "全部", ...kindNames, failed: "整合失败" };
-  app.innerHTML = paper(`<div class="between">${title("记忆浏览")}${action(
-    "重置",
-    "filter",
-  )}</div>
+  if (!$("#rows") || !!$("[data-do=unpin]") !== !!entity)
+    app.innerHTML = paper(`<div class="between">${title("记忆浏览")}${action(
+      "重置",
+      "filter",
+    )}</div>
  <div class="filter"><form class="search" id="find">${ico(
    "search",
  )}<input type="search" name="query" placeholder="搜索记忆内容" value="${esc(
@@ -520,7 +535,13 @@ function browser() {
    .join("")}</div></div>
  ${
    entity ? action(esc(label) + ico("x"), "unpin", "tag") : ""
- }<div id="rows">${loading}</div>`);
+ }<div id="rows">${skeleton(6)}</div>`);
+  else {
+    $("#find input").value = query;
+    for (const btn of app.querySelectorAll("[data-do=kind]"))
+      btn.classList.toggle("active", kind === btn.dataset.kind);
+  }
+
   fill("#rows", async () => {
     const res = await api("browse", browse);
     return (
@@ -535,7 +556,7 @@ async function graph() {
   app.innerHTML = paper(
     `<div class="between wrap">${title(
       "实体共现图",
-    )}<small>连线粗细表示共同出现次数</small></div><div id="network">${loading}</div>`,
+    )}<small>连线粗细表示共同出现次数</small></div><div id="network"><div class="map-wait">${loading}</div></div>`,
   );
   const rev = version;
   try {
@@ -576,6 +597,7 @@ async function graph() {
     )}复位</button>
     </div></div><div id="map"></div></div><aside id="neighbors"></aside>`;
     drawGraph();
+    $("#network").classList.add("resolved");
   } catch (e) {
     if (rev === version) $("#network").innerHTML = tooltip(info(e));
   }
@@ -948,7 +970,7 @@ function recall() {
  ${title(
    "召回测试",
  )}<label>当前提问<textarea required maxlength="500" name="question" rows="4" placeholder="我们上次聊到的摄影地点是哪儿？"></textarea></label>
- <label>上一条消息 <small>可选</small><textarea name="previous" maxlength="1200" rows="2" placeholder="补充追问所需的上下文"></textarea></label>
+ <label><span>上一条消息 <small class="optional">可选</small></span><textarea name="previous" maxlength="1200" rows="2" placeholder="补充追问所需的上下文"></textarea></label>
  <div class="pair"><label>发言者 ID<input maxlength="120" name="sender" placeholder="可选"></label><label>昵称<input maxlength="120" name="nickname" placeholder="可选"></label></div>
  <button class="primary">${ico("send")} 开始测试</button>
  ${action("查看最近一次聊天召回", "snapshot")}</form>
@@ -975,15 +997,195 @@ const options = (entries, pick) =>
         )}</option>`,
     )
     .join("");
+// Keep select values in the form. The shared list lives outside the animated
+// page so it can open either above or below a field, even in the narrow iframe.
+const menu = $("#choices");
+let picker;
+function closeChoices() {
+  if (!picker) return;
+  picker.button.setAttribute("aria-expanded", "false");
+  picker.button.removeAttribute("aria-activedescendant");
+  menu.hidden = true;
+  menu.replaceChildren();
+  picker = null;
+}
+function highlight(index) {
+  const row = menu.children[index];
+  if (!row) return;
+  menu.children[picker.index]?.classList.remove("highlight");
+  picker.index = index;
+  row.classList.add("highlight");
+  picker.button.setAttribute("aria-activedescendant", row.id);
+  const y = row.offsetTop;
+  if (y < menu.scrollTop) menu.scrollTop = y - 5;
+  else if (y + row.offsetHeight > menu.scrollTop + menu.clientHeight)
+    menu.scrollTop = y + row.offsetHeight - menu.clientHeight + 5;
+}
+function commitChoice(index) {
+  const { select, button } = picker;
+  closeChoices();
+  button.focus({ preventScroll: true });
+  if (select.selectedIndex === index) return;
+  select.selectedIndex = index;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+function placeChoices() {
+  if (!picker) return;
+  const rect = picker.button.getBoundingClientRect();
+  const width = document.documentElement.clientWidth;
+  if (!picker.button.isConnected || rect.bottom < 0 || rect.top > innerHeight) {
+    closeChoices();
+    return;
+  }
+  const compact = picker.button.closest(".time-fields");
+  const min = compact ? 90 : picker.select === scope ? 315 : 180;
+  const size = Math.min(width - 20, Math.max(min, rect.width));
+  menu.style.width = size + "px";
+  menu.style.left = Math.max(10, Math.min(rect.left, width - 10 - size)) + "px";
+  const below = innerHeight - rect.bottom - 16,
+    above = rect.top - 16;
+  const cap = picker.select.name === "weekday" ? 350 : 286;
+  const up = below < Math.min(cap, menu.scrollHeight) && above > below;
+  menu.classList.toggle("above", up);
+  menu.style.maxHeight = Math.max(72, Math.min(up ? above : below, cap)) + "px";
+  menu.style.top = up ? "auto" : rect.bottom + 6 + "px";
+  menu.style.bottom = up ? innerHeight - rect.top + 6 + "px" : "auto";
+}
+function showChoices(select, button) {
+  closeChoices();
+  picker = { select, button, index: -1, typed: "", at: 0 };
+  menu.setAttribute("aria-label", select.getAttribute("aria-label"));
+  menu.innerHTML = Array.from(select.options, (option, i) => {
+    const kind = option.dataset.kind;
+    const mark = kind
+      ? `<span class="session-icon">${ico(
+          kind === "private" ? "person" : "users",
+        )}</span>`
+      : "";
+    return `<div role="option" id="choice-${i}" aria-selected="${
+      option.selected
+    }">${mark}<span class="option-text">${esc(option.textContent)}</span>${ico(
+      "check",
+    )}</div>`;
+  }).join("");
+  button.setAttribute("aria-expanded", "true");
+  menu.hidden = false;
+  placeChoices();
+  if (picker) highlight(select.selectedIndex);
+}
+function styleSelect(select) {
+  const name = select.getAttribute("aria-label");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "choice";
+  button.setAttribute("role", "combobox");
+  button.setAttribute("aria-controls", "choices");
+  button.setAttribute("aria-haspopup", "listbox");
+  button.setAttribute("aria-expanded", "false");
+  const icon = select.dataset.icon;
+  button.innerHTML =
+    (icon ? `<span class="choice-icon">${ico(icon)}</span>` : "") +
+    '<span class="choice-label"></span>' +
+    ico("down");
+  select.before(button);
+  select.hidden = true;
+  function sync() {
+    const label = select.selectedOptions[0]?.textContent || "选择会话";
+    button.querySelector(".choice-label").textContent = label;
+    if (select === scope) {
+      button.querySelector(".choice-icon").innerHTML = ico(
+        select.selectedOptions[0]?.dataset.kind === "private"
+          ? "person"
+          : "users",
+      );
+    }
+    button.title = label;
+    button.disabled = select.disabled;
+    button.setAttribute("aria-label", name + "，" + label);
+  }
+  sync();
+  select.addEventListener("change", sync);
+  button.onclick = () =>
+    picker?.button === button ? closeChoices() : showChoices(select, button);
+  button.onkeydown = (e) => {
+    if (e.ctrlKey || e.metaKey) return;
+    const open = picker?.button === button;
+    if (e.key === "Tab") {
+      closeChoices();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (open) {
+        e.preventDefault();
+        closeChoices();
+      }
+      return;
+    }
+    if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (open) commitChoice(picker.index);
+      else showChoices(select, button);
+      return;
+    }
+    const arrow = ["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key);
+    if (!arrow && (e.key.length !== 1 || e.altKey)) return;
+    e.preventDefault();
+    if (!open) showChoices(select, button);
+    if (!picker) return;
+    const last = select.length - 1;
+    if (arrow) {
+      const next = {
+        Home: 0,
+        End: last,
+        ArrowUp: picker.index - 1,
+        ArrowDown: picker.index + 1,
+      }[e.key];
+      highlight(Math.min(last, Math.max(0, next)));
+    } else {
+      const now = performance.now();
+      picker.typed =
+        (now - picker.at < 700 ? picker.typed : "") + e.key.toLowerCase();
+      picker.at = now;
+      const match = Array.from(select.options).findIndex((o) =>
+        o.textContent.toLowerCase().includes(picker.typed),
+      );
+      if (match >= 0) highlight(match);
+    }
+  };
+  return sync;
+}
+menu.onpointerdown = (e) => {
+  if (e.pointerType === "mouse" && e.target !== menu) e.preventDefault();
+};
+menu.onclick = (e) => {
+  const row = e.target.closest('[role="option"]');
+  if (row && picker)
+    commitChoice(Array.prototype.indexOf.call(menu.children, row));
+};
+for (const event of ["pointerdown", "focusin"])
+  document.addEventListener(event, (e) => {
+    if (picker && !menu.contains(e.target) && !picker.button.contains(e.target))
+      closeChoices();
+  });
+window.addEventListener("blur", closeChoices);
+window.addEventListener("scroll", placeChoices, { passive: true });
+window.addEventListener("resize", placeChoices);
+const syncScope = styleSelect(scope);
 function planForm(data) {
   const p = data.plan;
+  const [hour, minute] = p.time.split(":");
+  const times = Array.from({ length: 60 }, (_, i) => {
+    const n = String(i).padStart(2, "0");
+    return [n, n];
+  });
   const providers = [["", "关闭"], ...data.providers.map((id) => [id, id])];
   if (p.provider && !data.providers.includes(p.provider))
     providers.push([p.provider, p.provider + "（不可用）"]);
   return `<form class="paper stack" id="plan">
  <div class="between">${title("清理计划")}<small>${esc(data.zone)}</small></div>
  ${tickbox("enabled", "启用定时清理", p.enabled)}
- <div class="pair"><label>执行周期<select name="weekday">${options(
+ <div class="pair"><label>执行周期<select name="weekday" aria-label="执行周期" data-icon="calendar">${options(
    [
      "每天",
      "每周一",
@@ -996,14 +1198,18 @@ function planForm(data) {
    ].map((x, i) => [i - 1, x]),
    p.weekday,
  )}</select></label>
- <label>执行时间<input type="time" name="time" value="${esc(
-   p.time,
- )}" required></label></div>
- <label>扫描范围<select name="limit">${options(
+ <div class="time-group">执行时间<div class="time-fields">${ico("clock")}
+ <select name="hour" aria-label="小时">${options(
+   times.slice(0, 24),
+   hour,
+ )}</select><span>:</span>
+ <select name="minute" aria-label="分钟">${options(times, minute)}</select>
+ </div></div></div>
+ <label>扫描范围<select name="limit" aria-label="扫描范围" data-icon="stack">${options(
    [50, 200, 500].map((n) => [n, `最近 ${n} 条记忆`]),
    p.limit,
  )}</select></label>
- <label>AI 审核模型<select name="provider">${options(
+ <label>AI 审核模型<select name="provider" aria-label="AI 审核模型" data-icon="observation">${options(
    providers,
    p.provider,
  )}</select><small>每次最多核对 8 条事实与入库原文，疑点放入待审核。</small></label>
@@ -1132,19 +1338,34 @@ function report(data) {
 async function maintenance(poll = false) {
   const at = version;
   clearTimeout(timer);
-  if (!poll) app.innerHTML = paper(loading);
+  if (!poll)
+    app.innerHTML = `<div class="grid maintenance">
+  ${paper(title("清理计划") + skeleton(6), "plan-wait")}
+  ${paper(title("清理记录", "gold") + skeleton(5), "report-wait")}</div>`;
   try {
     const data = await api("maintenance");
     if (at !== version) return;
     maintenanceData = data;
-    if (poll && $("#report")) $("#report").innerHTML = report(data);
-    else
-      app.innerHTML = `<div class="grid maintenance">${planForm(
-        data,
-      )}<div class="paper" id="report">${report(data)}</div></div>`;
+    if (poll && $("#report")) {
+      const panel = $("#report");
+      const open = Array.from(panel.querySelectorAll("details"), (d) => d.open);
+      panel.innerHTML = report(data);
+      panel.querySelectorAll("details").forEach((d, i) => {
+        if (i < open.length) d.open = open[i];
+      });
+    } else {
+      const grid = app.firstElementChild;
+      grid.innerHTML =
+        planForm(data) + `<div class="paper" id="report">${report(data)}</div>`;
+      grid.querySelectorAll("select").forEach(styleSelect);
+      grid.classList.add("resolved");
+    }
     if (data.running) timer = setTimeout(() => maintenance(true), 2600);
   } catch (e) {
-    if (at === version) app.innerHTML = paper(tooltip(info(e)));
+    if (at === version) {
+      if (poll && $("#report")) toast(info(e));
+      else app.innerHTML = paper(tooltip(info(e)));
+    }
   }
 }
 async function change(op, params, msg) {
@@ -1156,22 +1377,30 @@ async function change(op, params, msg) {
     return;
   }
   toast(msg);
-  await maintenance(op !== "schedule");
+  await maintenance(true);
 }
 function planValues(form) {
   const f = new FormData(form);
   return {
     enabled: f.has("enabled"),
     weekday: Number(f.get("weekday")),
-    time: f.get("time"),
+    time: f.get("hour") + ":" + f.get("minute"),
     limit: Number(f.get("limit")),
     archive: f.has("archive"),
     recover: f.has("recover"),
     provider: f.get("provider"),
   };
 }
+const tabNames = Object.keys(tabs);
+nav.style.setProperty("--tabs", tabNames.length);
+nav.innerHTML = Object.entries(tabs)
+  .map(([key, label]) =>
+    action(ico(key) + `<span>${label}</span>`, "nav", "", `data-key="${key}"`),
+  )
+  .join("");
 function navigate(tab) {
   clearTimeout(timer);
+  closeChoices();
   version++;
   $("#toast").hidden = true;
   drawer.close();
@@ -1179,44 +1408,61 @@ function navigate(tab) {
   inside.replaceChildren();
   network = undefined;
   maintenanceData = undefined;
+  const nextIndex = tabNames.indexOf(tab);
+  const direction = Math.sign(nextIndex - tabNames.indexOf(current));
   current = tab;
-  nav.innerHTML = Object.entries(tabs)
-    .map(([k, t]) =>
-      action(
-        ico(k) + `<span>${t}</span>`,
-        "nav",
-        k === current ? "active" : "",
-        `data-key="${k}" ${k === current ? 'aria-current="page"' : ""}`,
-      ),
-    )
-    .join("");
+  for (const button of nav.children) {
+    const active = button.dataset.key === tab;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  nav.style.setProperty("--index", nextIndex);
   nav.hidden = false;
-  $(".mascot img").src = `./seio/${
-    {
-      home: "inspect",
-      graph: "inspect",
-      book: "notes",
-      search: "notes",
-      broom: "ok",
-    }[current]
-  }.png`;
+  const portrait = $(".mascot img");
+  const face = {
+    home: "inspect",
+    graph: "inspect",
+    book: "notes",
+    search: "notes",
+    broom: "ok",
+  }[tab];
+  if (portrait.dataset.pose !== face) {
+    portrait.dataset.pose = face;
+    portrait.src = `./seio/${face}.png`;
+    portrait.classList.toggle("wave");
+  }
+  const top = nav.offsetTop;
+  document.querySelector("main").style.minHeight = `calc(100svh + ${Math.min(
+    top,
+    Math.max(0, window.scrollY),
+  )}px)`;
+  if (window.scrollY > top) window.scrollTo(0, top);
+  app.replaceChildren();
+  app.style.setProperty("--shift", direction * 9 + "px");
   ({
     home: dashboard,
     book: browser,
     graph,
     search: recall,
     broom: maintenance,
-  })[current]();
+  })[tab]();
+  app.firstElementChild.classList.add("enter-page");
 }
 async function start() {
   const id = ++version;
   clearTimeout(timer);
+  closeChoices();
   drawer.close();
   $("#confirm").close();
-  nav.hidden = true;
-  app.innerHTML = paper(loading);
   const last = scope.value;
   scope.disabled = true;
+  syncScope();
+  const refresh = $("#reload");
+  refresh.disabled = true;
+  refresh.classList.add("refreshing");
+  app.inert = true;
+  nav.inert = true;
   try {
     if (!bridge) throw Error("请从 AstrBot 的扩展功能打开记忆手账。");
     const data = await api("sessions");
@@ -1233,7 +1479,11 @@ async function start() {
       }),
       last,
     );
+    data.sessions.forEach((session, i) => {
+      scope.options[i].dataset.kind = session.type;
+    });
     if (!data.sessions.length) {
+      nav.hidden = true;
       scope.innerHTML = "<option>未启用会话</option>";
       app.innerHTML = paper(
         empty("还没有启用记忆的会话", "在目标群聊或私聊中发送 /hmem enable"),
@@ -1241,6 +1491,7 @@ async function start() {
       return;
     }
     if (!data.configured) {
+      nav.hidden = true;
       app.innerHTML = paper(
         empty(
           "尚未连接 Hindsight",
@@ -1258,7 +1509,14 @@ async function start() {
     scope.title = scope.value;
     navigate(current);
   } catch (e) {
-    if (id === version) app.innerHTML = paper(tooltip(info(e)));
+    if (id === version) {
+      nav.hidden = true;
+      app.innerHTML = paper(tooltip(info(e)));
+    }
+  } finally {
+    syncScope();
+    app.inert = nav.inert = refresh.disabled = false;
+    refresh.classList.remove("refreshing");
   }
 }
 document.addEventListener("submit", async (e) => {
@@ -1321,6 +1579,7 @@ document.addEventListener("click", async (e) => {
   try {
     switch (op) {
       case "nav":
+        if (current === key) break;
         if (key === "book") resetBrowser();
         navigate(key);
         break;
@@ -1328,6 +1587,7 @@ document.addEventListener("click", async (e) => {
         start();
         break;
       case "period":
+        if (period === el.dataset.period) break;
         period = el.dataset.period;
         trend();
         break;
@@ -1337,6 +1597,11 @@ document.addEventListener("click", async (e) => {
         navigate("book");
         break;
       case "kind":
+        if (
+          kind === browse.kind &&
+          browse.query === $("#find input").value.trim()
+        )
+          break;
         browse.query = $("#find input").value.trim();
         browse.kind = kind;
         browse.page = 1;

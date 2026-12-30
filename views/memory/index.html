@@ -15,11 +15,14 @@
           <h1>记忆手账</h1>
         </div>
         <div class="controls">
-          <label class="chooser"
-            ><span data-icon="users"></span
-            ><select id="scope" aria-label="选择会话"></select
-            ><span data-icon="down"></span
-          ></label>
+          <div class="chooser">
+            <select
+              id="scope"
+              aria-label="选择会话"
+              data-icon="users"
+              disabled
+            ></select>
+          </div>
           <button
             id="reload"
             title="刷新"
@@ -30,7 +33,7 @@
         </div>
         <div class="mascot">
           <i class="spark"></i><i class="spark"></i><i class="spark"></i
-          ><img src="./seio/inspect.png" alt="" />
+          ><img src="./seio/inspect.png" data-pose="inspect" alt="" />
         </div>
       </header>
       <nav id="nav" aria-label="手账页面" hidden></nav>
@@ -38,6 +41,7 @@
         <div class="paper empty">正在打开记忆手账…</div>
       </section>
     </main>
+    <div id="choices" role="listbox" hidden></div>
     <dialog id="drawer" aria-labelledby="drawerTitle">
       <div class="drawerhead">
         <button

@@ -2,6 +2,8 @@
 
 Sign in as the AstrBot Dashboard administrator. Under **Plugins**, open **Hindsight 长期记忆 → 记忆手账** and select a session at the top right. If the list is empty, use `/hmem enable` in the target conversation. The selector follows the plugin's exact UMO allowlist.
 
+Select a session or schedule option with touch or the arrow keys. Press Enter to choose and Escape to cancel. Pick hours and minutes separately in 24-hour time. Tab and menu transitions follow your system’s reduced motion preference.
+
 ![Overview with sample records](../assets/overview.png)
 
 | Tab | Use |
