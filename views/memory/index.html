@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hindsight · 记忆手账</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <div class="wordmark"><i class="spark"></i>HINDSIGHT</div>
+          <h1>记忆手账</h1>
+        </div>
+        <div class="controls">
+          <label class="chooser"
+            ><span data-icon="users"></span
+            ><select id="scope" aria-label="选择会话"></select
+            ><span data-icon="down"></span
+          ></label>
+          <button
+            id="reload"
+            title="刷新"
+            aria-label="刷新"
+            class="iconbtn"
+            data-icon="refresh"
+          ></button>
+        </div>
+        <div class="mascot">
+          <i class="spark"></i><i class="spark"></i><i class="spark"></i
+          ><img src="./seio/reading.png" alt="" />
+        </div>
+      </header>
+      <nav id="nav" aria-label="手账页面" hidden></nav>
+      <section id="app" aria-live="polite">
+        <div class="paper empty">正在打开记忆手账…</div>
+      </section>
+    </main>
+    <dialog id="drawer" aria-labelledby="drawerTitle">
+      <div class="drawerhead">
+        <button
+          id="back"
+          aria-label="返回上一级"
+          data-icon="back"
+          class="iconbtn"
+        ></button>
+        <h2 id="drawerTitle"></h2>
+        <button
+          id="close"
+          aria-label="关闭"
+          data-icon="x"
+          class="iconbtn"
+        ></button>
+      </div>
+      <div id="inside"></div>
+    </dialog>
+    <dialog id="confirm">
+      <h2 id="ask"></h2>
+      <p id="explain"></p>
+      <form method="dialog" class="row end">
+        <button value="cancel">取消</button
+        ><button class="primary" id="yes" value="yes">确定</button>
+      </form>
+    </dialog>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

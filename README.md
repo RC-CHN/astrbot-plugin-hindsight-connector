@@ -16,6 +16,14 @@
 
 白名单默认为空，不会对任何会话调用 Hindsight。匹配完整 UMO，不支持通配符；如果 AstrBot 的 `unique_session` 将群聊按成员拆分，记忆也遵循这个拆分。`/reset`、`/new` 或更换人格不改变相同 UMO 的 Bank。
 
+## 记忆手账
+
+在 AstrBot 仪表盘的 **插件 → Hindsight 长期记忆** 打开「记忆手账」。选择会话后可以查看写入趋势、类型占比和实体图谱，追溯原文，测试召回，在「定时清理」中直接配置计划。定时执行、AI 审核、自动归档和整合重试默认关闭。
+
+[中文使用指南](docs/zh/webui.md) · [English guide](docs/en/webui.md)
+
+![记忆手账，使用演示数据](docs/assets/overview.png)
+
 ## 默认行为
 
 | 配置 | 默认值 | 含义 |
@@ -83,7 +91,8 @@ Hindsight 默认在新事实提取后自动安排后台观察整合，不需要�
 | 提前上传当前缓冲 | 可选，管理员 `/hmem flush`；不会等待整合完成 |
 | 鉴权阻塞、服务端提取失败或连续提交失败后的恢复 | 修复原因后管理员 `/hmem retry`；普通短暂网络故障会自动退避重试 |
 | 即时连接诊断 | 可选，管理员 `/hmem check`；不触发提取或整合 |
-| 纠错、失效标记、删除记忆、修改规则后重提取旧文档或重建旧观察 | 通过 Hindsight 控制台或对应 API 显式执行；插件不会批量改写已有记忆 |
+| 复核原文、标记失效、恢复归档、重试失败整合 | 记忆手账 → 定时清理 |
+| 修改原文、删除记忆、修改规则后重提取旧文档或重建旧观察 | 通过 Hindsight 控制台或对应 API 显式执行；插件不会批量改写已有记忆 |
 | `reflect`，根据记忆进行多步推理 | 普通聊天不调用；可选的定期总结通过 Mental Model 在 Hindsight 后台运行 |
 | Mental Models，面向指定问题的常驻总结 | 开启插件的“定期总结”后自动创建、定时更新；`/hmem summary` 查看，`/hmem refresh` 立即刷新 |
 
@@ -149,7 +158,7 @@ Hindsight 默认在新事实提取后自动安排后台观察整合，不需要�
 | `/hmem retry` | 重新尝试当前 UMO 的失败或阻塞任务 |
 | `/hmem help` | 查看图片版快捷操作说明 |
 
-查看指令默认发送**本地渲染的卡片图片**：宽 960 像素，中文自动换行，列表每条预览最多 200 字，状态、时间和正文分层排版。时间按 AstrBot 主机时区显示。图片不经过外部文转图服务，也不调用生成模型。字体复用 AstrBot 的字体加载器；在缺少中文字体的容器中，可安装 Noto Sans CJK，或使用 AstrBot 的 `data/font.ttf`。
+查看指令默认发送**本地渲染的卡片图片**。Seio 会根据指令和状态切换表情，帮助页将指令和说明分栏显示。卡片宽 960 像素，中文自动换行，列表每条预览最多 200 字。时间按 AstrBot 主机时区显示。字体复用 AstrBot 的字体加载器，缺少中文字体时可安装 Noto Sans CJK，或使用 AstrBot 的 `data/font.ttf`。
 
 末尾加 `--text` 临时获取可复制的文字，例如 `/hmem recent 2 --text`、`/hmem status --text`。配置项 `render_images` 可以统一关闭图片，渲染失败时也会自动回退文字。开关和提交确认保持简短文字。卡片临时文件由 AstrBot 在事件结束时清理；配色与排版参数在 `templates/card.json`。
 
@@ -159,7 +168,7 @@ Hindsight 默认在新事实提取后自动安排后台观察整合，不需要�
 
 连接卡显示检查时间、耗时、HTTP 状态、API 主机及缓存标记。检测通过一次只读 `GET` 统计请求完成，总超时为 3 秒；不创建记忆库、不调用 LLM、embedding 或 rerank。区分未配置、鉴权失败、权限不足、接口地址错误、限流、服务端故障、网络超时及响应格式异常；有明确底层异常时进一步提示 DNS、TLS 或连接拒绝，并给出排查建议。不展示密钥、原始响应正文或异常中的敏感内容。
 
-新会话的记忆库尚未创建时，显示“API 可达”，并说明首次提交时自动创建；代理或错误端口返回的通用 404 不会被判为连接正常。停用后检查标为暂停，已有检测记录会注明“不是当前检测结果”。修复配置并重载后，执行 `/hmem check --text` 获取可复制的即时诊断。**API 连通不代表提取、观察整合或模型服务均正常**，还需结合队列错误与 Hindsight 日志判断。
+新会话的记忆库尚未创建时，显示“API 可达”，并说明首次提交时自动创建；代理或错误端口返回的通用 404 不会被判为连接正常。停用后检查标为暂停，已有检测记录标为“上次检查”。修复配置并重载后，执行 `/hmem check --text` 获取可复制的即时诊断。**API 连通不代表提取、观察整合或模型服务均正常**，还需结合队列错误与 Hindsight 日志判断。
 
 ## 关闭与重新开启
 
@@ -193,7 +202,7 @@ LLM 工具为 `remember_current_context()`，JSON 参数为 `{}`，不接收摘�
 
 ## 持久化与故障处理
 
-本地状态放在 AstrBot 官方插件数据目录：`data/plugin_data/astrbot_plugin_hindsight_connector/memory.sqlite3`。数据库保存实例身份、增量去重记录及 outbox；不要随意删除，否则会生成新的实例身份和 Bank 映射。仓库、插件目录内不存放运行数据。
+本地状态放在 AstrBot 官方插件数据目录：`data/plugin_data/astrbot_plugin_hindsight_connector/memory.sqlite3`。数据库保存实例身份、增量去重记录、outbox、清理计划与审核记录；不要随意删除，否则会生成新的实例身份和 Bank 映射。仓库、插件目录内不存放运行数据。
 
 每批使用固定 `document_id` 和客户端生成的 `operation_id`，网络超时重试完全相同的请求。需要 Hindsight 支持客户端异步操作 ID 去重；内网服务已提供该接口。无法确认操作身份时暂停该批，不自动换新 ID 重交。接口故障按退避重试，连续 5 次提交故障后等待 `/hmem retry`；状态查询的临时故障继续低频查询，避免重新提取。
 
@@ -223,3 +232,7 @@ ASTRBOT_SOURCE=/path/to/AstrBot /path/to/AstrBot/.venv/bin/python -m pytest -q
 只验证连接诊断可运行 `pytest -q tests/test_live.py -k live_read_only_diagnosis`，检查新 Bank 的 404 及错误密钥的拒绝响应；全程只读，不创建 Bank、不调用模型。
 
 `tests/test_live_summary.py` 在临时 Bank 中用 AstrBot 的真实群聊输入构造器验证定期摘要：同名成员的偏好归属、机器人自报完成、可编辑预置、重复同步、启停、手动刷新与空库清理。测试最后删除临时 Bank；定时测试等待服务端默认的 5 分钟扫描周期，可能运行数分钟。
+
+## 图标与表情署名
+
+插件[图标](./logo.png)和[卡片表情](./views/memory/seio/)参考 [AstrBot Seio 娘表情包](https://github.com/AstrBotDevs/astrbot-seio-stickers) 中的「记录1」「书(阅读)」「耶」生成，原素材画师为 @失效药片。原仓库注明素材仅限非商业使用。本插件的 MIT 许可适用于代码，不涵盖这些插画。

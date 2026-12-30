@@ -54,9 +54,9 @@ async def plugin(adapter, tmp_path, monkeypatch):
     monkeypatch.setattr(
         adapter.StarTools, "get_data_dir", lambda _: tmp_path / "plugin"
     )
-    instance = adapter.HindsightConnector(
-        SimpleNamespace(), Config(umo_whitelist=["allowed"])
-    )
+    context = SimpleNamespace(registered_web_apis=[])
+    context.register_web_api = lambda *args: context.registered_web_apis.append(args)
+    instance = adapter.HindsightConnector(context, Config(umo_whitelist=["allowed"]))
     await instance.initialize()
     instance.task.cancel()
     with suppress(asyncio.CancelledError):
@@ -454,7 +454,8 @@ async def test_status_caches_remote_reads_and_disable_stops_them(plugin):
     await anext(plugin.memory_command(Event(), "disable"))
     second = await anext(plugin.memory_command(Event(), "status --text"))
     assert "已停用" in second and plugin.client.diagnose.await_count == 1
-    assert "不是当前检测结果" in second
+    assert "上次检查：" in second and "连接正常" in second
+    assert "本次检查" not in second
     paused = await anext(plugin.memory_command(Event(), "check --text"))
     assert "检测已暂停" in paused and plugin.client.diagnose.await_count == 1
     await anext(plugin.memory_command(Event(), "recent --text"))
@@ -1523,3 +1524,63 @@ async def test_disable_reports_remote_pause_failure_and_enable_requests_sync(
     assert plugin.enabled("allowed")
     plugin.summaries.sync.assert_awaited_once_with("allowed")
     assert "已启用" in results[0]
+
+
+async def test_memory_page_auth_scope_and_cross_bank_source(plugin):
+    from uuid import uuid4
+
+    from astrbot.api.web import bind_request_context
+
+    plugin.context.get_config = lambda **_: {"dashboard": {"username": "owner"}}
+    body = {"umo": "allowed", "id": str(uuid4())}
+    request = SimpleNamespace(
+        username="other",
+        content_type="application/json",
+        json=AsyncMock(return_value=body),
+    )
+    with bind_request_context(request):
+        assert (await plugin._dashboard("sessions")).status_code == 403
+        request.username = "owner"
+        body["umo"] = "denied"
+        assert (await plugin._dashboard("browse")).status_code == 403
+        plugin.client.list_memories.assert_not_called()
+        body["umo"] = "allowed"
+        plugin.client.request = AsyncMock(
+            side_effect=[
+                {
+                    "id": body["id"],
+                    "state": "valid",
+                    "document_id": "doc",
+                    "chunk_id": "part",
+                    "text": "Granted fact",
+                },
+                {
+                    "bank_id": "other",
+                    "chunk_id": "part",
+                    "document_id": "doc",
+                    "chunk_text": "Unrelated secret",
+                },
+            ]
+        )
+        response = await plugin._dashboard("detail")
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert json.loads(response.body)["text"] == "Granted fact"
+        assert b"Unrelated secret" not in response.body
+
+
+async def test_dashboard_preview_keeps_chat_snapshot(plugin):
+    from astrbot.api.web import bind_request_context
+
+    plugin.context.get_config = lambda **_: {"dashboard": {"username": "owner"}}
+    body = {"umo": "allowed", "question": "What language?"}
+    request = SimpleNamespace(
+        username="owner",
+        content_type="application/json",
+        json=AsyncMock(return_value=body),
+    )
+    plugin.recalls["allowed"] = {"body": "Previous turn"}
+    with bind_request_context(request):
+        response = await plugin._dashboard("recall")
+    assert json.loads(response.body)["count"] == 1
+    assert b"Prefers Python" in response.body
+    assert plugin.recalls["allowed"] == {"body": "Previous turn"}

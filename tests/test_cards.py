@@ -17,6 +17,13 @@ def test_wrap_handles_cjk_newlines_and_long_identifiers():
         assert all(font.getlength(line) <= 240 for line in lines)
 
 
+def test_wrap_keeps_a_command_together_at_the_end_of_a_line():
+    font = ImageFont.load_default(size=24)
+    command = "/hmem check --text"
+    width = round(font.getlength(command)) + 2
+    assert wrap_text(f"Retry with {command}", font, width, 2) == ["Retry with", command]
+
+
 def test_card_render_and_plain_text_share_data(tmp_path):
     def font(size, bold=False):
         return ImageFont.load_default(size=size)

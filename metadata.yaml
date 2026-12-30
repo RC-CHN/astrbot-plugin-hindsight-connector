@@ -1,7 +1,13 @@
 name: astrbot_plugin_hindsight_connector
 display_name: Hindsight 长期记忆
 desc: 按 UMO 白名单启用的长期记忆，临时召回、上下文增量、异步批量提取，不采集工具输出。
-version: v0.3.3
+version: v0.4.0
 author: RC-CHN
 repo: https://github.com/RC-CHN/astrbot-plugin-hindsight-connector
 astrbot_version: '>=4.28.0,<5'
+views:
+  - name: memory
+    target: plugin_page
+    title: 记忆手账
+    icon: logo.png
+    description: 查看记忆趋势与实体图谱、追溯原文、测试召回并设置定时清理

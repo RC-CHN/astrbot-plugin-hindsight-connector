@@ -23,7 +23,9 @@ from astrbot.core.utils.t2i.local_strategy import FontManager
 
 from .connector.cards import Card, display_time, render_card
 from .connector.client import HindsightClient, HindsightError
+from .connector.dashboard import ROUTE, dashboard_response
 from .connector.identity import source_identity, speaker_label
+from .connector.maintenance import Maintenance
 from .connector.material import (
     MEMORY_PREFIX,
     collect_material,
@@ -99,6 +101,7 @@ class HindsightConnector(Star):
         self.worker = None
         self.task = None
         self.summary_task = None
+        self.maintenance = None
         self.summaries = None
         self.wake = asyncio.Event()
         self.active = weakref.WeakValueDictionary()
@@ -148,10 +151,20 @@ class HindsightConnector(Star):
         self.summaries = SummaryManager(
             self.store, self.client, self.config, self.enabled
         )
+        self.maintenance = Maintenance(self)
+        self.context.register_web_api(
+            ROUTE,
+            self._dashboard,
+            ["POST"],
+            "Manage Hindsight memory from the Dashboard",
+        )
         self.task = asyncio.create_task(self._work(), name="hindsight-outbox")
         self.summary_task = asyncio.create_task(
             self._summary_work(), name="hindsight-summaries"
         )
+
+    async def _dashboard(self, action: str):
+        return await dashboard_response(self, action)
 
     async def _summary_work(self):
         """Keep server schedules in sync independently of the retain outbox."""
@@ -161,6 +174,12 @@ class HindsightConnector(Star):
             except Exception as exc:
                 self.logger.warning(
                     "Hindsight summary sync error: %s", type(exc).__name__
+                )
+            try:
+                await self.maintenance.tick()
+            except Exception as exc:
+                self.logger.warning(
+                    "Maintenance scheduler error: %s", type(exc).__name__
                 )
             await asyncio.sleep(60)
 
@@ -853,6 +872,7 @@ class HindsightConnector(Star):
             "连接诊断" if force_check else "记忆状态",
             subtitle=umo,
             badge="已启用" if enabled else "已停用",
+            portrait="notes",
         )
         card.metrics = [
             {
@@ -867,7 +887,7 @@ class HindsightConnector(Star):
             },
         ]
         if not enabled:
-            idle = "已暂停；再次开启后重新计算空闲时间。"
+            idle = "已暂停提交。"
         elif umo in self.active_umos():
             idle = "对话进行中，等待最终回复后重新计时。"
         elif status["rounds"]:
@@ -898,16 +918,15 @@ class HindsightConnector(Star):
         card.sections.append({"title": "本地队列", "text": queue})
         cached = self.stats_cache.get(umo)
         connection = {"title": "连接状态", "tag": "未配置", "text": ""}
-        remote = "已有记忆与本地队列保留。"
         if not enabled:
             connection.update(
                 tag="检测已暂停",
-                text="当前会话已停用，不发起连接检查。用 /hmem enable 开启。",
+                text="/hmem enable 恢复当前会话记忆",
             )
             if cached:
                 previous = cached["probe"]
                 connection["meta"] = (
-                    f"上次检查：{display_time(previous['checked_at'])} · {previous['label']}（不是当前检测结果）"
+                    f"上次检查：{display_time(previous['checked_at'])} · {previous['label']}"
                 )
         elif not self.client:
             missing = []
@@ -955,14 +974,13 @@ class HindsightConnector(Star):
                     if part
                 ),
             )
-            data = probe["stats"]
-            if probe["state"] == "empty":
-                remote = (
-                    "记忆库尚未创建，首次提交记忆时自动建立。连接检查不会创建 Bank。"
+            if probe["state"] == "ok":
+                data = probe["stats"]
+                card.portrait = (
+                    "error"
+                    if jobs.get("failed") or data.get("failed_consolidation")
+                    else "ok"
                 )
-            elif probe["state"] == "error":
-                remote = "本次未取得服务端统计，本地队列仍然保留。修复后用 /hmem check 立即复查。"
-            else:
                 observations = data.get("total_observations", 0)
                 raw_facts = sum(
                     data.get("nodes_by_fact_type", {}).get(kind, 0)
@@ -974,15 +992,19 @@ class HindsightConnector(Star):
                         {"label": "观察整合", "value": str(observations)},
                     ]
                 )
-                remote = f"待整合 {data.get('pending_consolidation', 0)} 条 · 整合失败 {data.get('failed_consolidation', 0)} 条\n最近写入：{display_time(data.get('last_memory_write_at'))}\nAPI 连通不代表提取或模型链路全部可用。"
+                card.sections.append(
+                    {
+                        "title": "Hindsight",
+                        "text": (
+                            f"待整合 {data.get('pending_consolidation', 0)} 条 · 整合失败 {data.get('failed_consolidation', 0)} 条\n"
+                            f"最近写入：{display_time(data.get('last_memory_write_at'))}"
+                        ),
+                    }
+                )
         card.sections.insert(0, connection)
-        card.sections.append({"title": "Hindsight", "text": remote})
         card.sections.append(await self._summary_status(umo, fresh=force_check))
-        card.footer = (
-            "只读检查 API、鉴权与统计读取，不调用 LLM、embedding 或 rerank。\n/hmem check --text 获取可复制的诊断结果。"
-            if force_check
-            else "/hmem check 立即检查连接 · /hmem help 查看指令\n检查结果缓存 30 秒；末尾加 --text 可复制文字。"
-        )
+        if enabled and not force_check:
+            card.footer = "/hmem check 检查连接 · /hmem help 查看指令"
         return card
 
     async def _summary_status(self, umo: str, *, fresh: bool = False) -> dict:
@@ -990,21 +1012,21 @@ class HindsightConnector(Star):
         section = {
             "title": "定期总结",
             "tag": "未开启",
-            "text": "可在插件配置开启；提示词和刷新间隔可编辑。",
+            "text": "在插件配置中开启定期总结。",
         }
         if not self.config.get("summary_enabled", False):
             if self.summaries and umo in await self.summaries.registered():
                 section.update(
                     tag="等待暂停同步",
-                    text="功能已关闭，后台正在停止该会话的远端自动刷新。",
+                    text="正在暂停远端自动刷新。",
                 )
             return section
         if not self.enabled(umo):
-            section.update(tag="已停用", text="当前会话不读取总结。")
+            section.update(tag="已停用", text="当前会话已停用。")
             if self.summaries and umo in await self.summaries.registered():
                 section.update(
                     tag="等待暂停同步",
-                    text="已停止本地使用；远端刷新尚待同步关闭，请检查连接。",
+                    text="远端暂停尚未同步，请检查连接。",
                 )
             return section
         if not self.client:
@@ -1031,23 +1053,23 @@ class HindsightConnector(Star):
                         f"上次完成：{display_time(model.get('last_refreshed_at'))}\n"
                         f"计划（UTC）：{(model.get('trigger') or {}).get('refresh_cron') or '已暂停'}\n"
                         + (
-                            "等待旧刷新任务完成后自动应用新提示词；旧摘要暂不注入聊天。"
+                            "本次刷新完成后更新提示词。"
                             if prompt_pending
-                            else "自动刷新已暂停；修复服务后用 /hmem refresh 重试。"
+                            else "自动刷新已暂停。用 /hmem refresh 重试。"
                             if model.get("last_refresh_failed_at")
-                            else "仅有新记忆时刷新；/hmem summary 查看，/hmem refresh 立即更新。"
+                            else "/hmem refresh 立即刷新"
                         )
                     ),
                 )
             else:
                 section.update(
                     tag="等待记忆",
-                    text="有记忆后后台自动创建总结；首次生成可能需要几分钟。",
+                    text="写入首条记忆后自动生成摘要。",
                 )
             if error := self.summaries.errors.get(umo):
                 section.update(
                     tag="配置同步失败",
-                    text=f"{error}\n后台会重试同步配置；旧计划可能仍在运行。",
+                    text=f"{error}\n等待后台重试。",
                 )
         except (HindsightError, TimeoutError) as exc:
             section.update(tag="读取失败", text=str(exc) or "读取超时")
@@ -1065,7 +1087,11 @@ class HindsightConnector(Star):
             ) from None
         section = await self._summary_status(umo, fresh=True)
         card = Card(
-            "会话长期摘要", subtitle=umo, badge=section["tag"], sections=[section]
+            "会话长期摘要",
+            subtitle=umo,
+            badge=section["tag"],
+            sections=[section],
+            portrait="reading",
         )
         if self.summaries.wanted(umo) and self.client:
             model = await self.summaries.read(umo)
@@ -1085,7 +1111,10 @@ class HindsightConnector(Star):
                     card.sections.append(
                         {"title": "暂无内容", "text": "页码已超出摘要范围。"}
                     )
-                card.subtitle += f"\n第 {page} / {(len(text) + 599) // 600} 页"
+                pages = (len(text) + 599) // 600
+                card.subtitle += f"\n第 {page} / {pages} 页"
+                if page < min(pages, 100):
+                    card.footer = f"/hmem summary {page + 1} 下一页"
             operation = await self.summaries.latest_operation(umo) if model else None
             if operation:
                 reason = (operation.get("details") or {}).get("failure_reason")
@@ -1109,11 +1138,9 @@ class HindsightConnector(Star):
                             "failed": "失败",
                             "cancelled": "已取消",
                         }.get(operation.get("status"), "未知"),
-                        "text": reasons.get(reason, "")
-                        or "用 /hmem status 检查进度；详细错误请在 Hindsight 查看。",
+                        "text": reasons.get(reason, "") or "/hmem status 查看进度",
                     }
                 )
-        card.footer = "/hmem summary 2 翻页 · 末尾加 --text 复制文字\n只读取已保存摘要；/hmem refresh 会调用总结模型。"
         return card
 
     async def _inspection_card(self, umo: str, action: str, argument: str) -> Card:
@@ -1134,13 +1161,17 @@ class HindsightConnector(Star):
             "recall": "最近一次召回",
         }
         card = Card(titles[action], subtitle=umo, badge="当前会话")
+        if action == "recent":
+            card.portrait = "reading"
+        elif action == "pending":
+            card.portrait = "notes"
         if action == "recall":
             snapshot = self.recalls.get(umo)
             if not snapshot:
                 card.sections = [
                     {
                         "title": "暂无快照",
-                        "text": "本次插件运行尚无该会话的召回记录。快照在重载后清空。",
+                        "text": "当前会话暂无召回记录。",
                     }
                 ]
             else:
@@ -1193,7 +1224,6 @@ class HindsightConnector(Star):
                             ),
                         },
                     )
-            card.footer = "读取已有快照，不重新召回。最多保留最近 128 个会话。\n/hmem recall --text 查看可复制文字。"
             return card
         page = 1
         if action in {"recent", "pending"}:
@@ -1209,7 +1239,6 @@ class HindsightConnector(Star):
             raise ValueError("用法：/hmem find 关键词，支持空格，最多 200 字。")
         if action == "pending":
             data = await self.store.pending(umo, page)
-            card.footer = "这些材料尚未在本地确认提取完成；状态可能滞后。\n/hmem flush 安排提交；/hmem pending 2 翻页。"
             for index, item in enumerate(data["items"], (page - 1) * 5 + 1):
                 card.sections.append(
                     {
@@ -1225,11 +1254,12 @@ class HindsightConnector(Star):
                 card.sections = [
                     {
                         "title": "当前会话已停用",
-                        "text": "已有记忆仍保留。开启后可查看服务端记忆；停用期间不发起远程查询。",
+                        "text": "/hmem enable 恢复当前会话记忆",
                     }
                 ]
                 return card
             if not self.client:
+                card.portrait = "error"
                 card.sections = [
                     {
                         "title": "服务未配置",
@@ -1256,21 +1286,35 @@ class HindsightConnector(Star):
                         "text": text[:200] + ("…" if len(text) > 200 else ""),
                     }
                 )
-            card.footer = (
-                "文本搜索，不运行语义召回或生成模型。"
-                if action == "find"
-                else f"/hmem recent {page + 1} 下一页 · /hmem find 关键词 搜索"
-            )
             if action == "find":
                 card.subtitle = "关键词：" + argument
         total = data.get("total", 0)
-        card.badge = f"共 {total} 条" if action == "find" else f"第 {page} 页"
-        card.subtitle += f"\n共 {total} 条 · {'仅显示前' if action == 'find' else '每页最多'} 5 条 · 每条预览 200 字"
+        if action == "find":
+            card.badge = f"共 {total} 条"
+            if total > len(card.sections):
+                card.subtitle += f"\n显示前 {len(card.sections)} 条"
+        else:
+            card.badge = f"第 {page} 页"
+            card.subtitle += f"\n共 {total} 条"
+            shortcuts = []
+            if page < 10000 and page * 5 < total:
+                shortcuts.append(f"/hmem {action} {page + 1} 下一页")
+            if action == "recent":
+                shortcuts.append("/hmem find 关键词 搜索")
+            elif card.sections and self.enabled(umo):
+                shortcuts.append("/hmem flush 提交增量")
+            card.footer = " · ".join(shortcuts)
         if not card.sections:
             card.sections = [
                 {
                     "title": "暂无结果",
-                    "text": "没有符合条件的内容，或当前页已超出范围。",
+                    "text": "页码超出范围。"
+                    if total
+                    else {
+                        "pending": "暂无待处理材料。",
+                        "recent": "暂无记忆。",
+                        "find": "没有匹配的记忆。",
+                    }[action],
                 }
             ]
         return card
@@ -1307,7 +1351,7 @@ class HindsightConnector(Star):
             yield event.plain_result(f"UMO：{umo}\nBank：{self.store.bank_id(umo)}")
         elif action in {"enable", "disable"}:
             if argument:
-                yield event.plain_result(f"用法：/hmem {action}（仅作用于当前会话）")
+                yield event.plain_result(f"用法：/hmem {action}")
                 return
             async with self.control_lock:
                 was_enabled = self.enabled(umo)
@@ -1348,32 +1392,26 @@ class HindsightConnector(Star):
                 try:
                     await self.summaries.sync(umo)
                     summary_note = (
-                        "\n已恢复定期总结配置；有记忆后自动维护摘要。"
+                        "\n定期总结配置已同步。"
                         if action == "enable"
-                        else "\n远端后续定期总结已暂停；已经排队或运行的刷新可能仍会完成。"
+                        else "\n定期总结已暂停。"
                     )
                 except HindsightError as exc:
-                    summary_note = f"\n总结计划尚未同步：{exc}；后台会重试，远端旧计划可能仍在运行。"
+                    summary_note = f"\n总结计划尚未同步：{exc}。等待后台重试。"
 
             if action == "enable":
-                message = (
-                    "当前会话已经启用，保留原有计时与队列。"
-                    if was_enabled
-                    else "已启用当前会话记忆，沿用原记忆库。\n已排队任务恢复；未合批材料保留，重新计算空闲时间，已达轮数/字符阈值则安排提交。\n不补录关闭期间的对话；失败任务需 /hmem retry。"
-                )
+                message = "已启用当前会话记忆。"
             else:
-                message = "已停用当前会话记忆：停止新采集、召回和后续提交。\n保留已有记忆与待处理材料，本轮未完成的采集作废。\n已发送的请求、已注入的内容及服务端任务无法撤回。用 /hmem enable 恢复。"
+                message = "已停用当前会话记忆。用 /hmem enable 恢复。"
             yield event.plain_result(message + summary_note)
         elif action == "refresh":
             if argument:
-                yield event.plain_result(
-                    "用法：/hmem refresh（调用模型，异步刷新当前会话摘要）"
-                )
+                yield event.plain_result("用法：/hmem refresh")
                 return
             try:
                 result = await self.summaries.refresh(umo)
                 yield event.plain_result(
-                    f"已安排或正在刷新当前会话摘要。任务：{result.get('operation_id', '未知')}\n刷新会调用总结模型；用 /hmem summary 或 /hmem status 查看结果。"
+                    f"摘要刷新任务：{result.get('operation_id', '未知')}\n/hmem summary 查看结果"
                 )
             except (HindsightError, TimeoutError, ValueError) as exc:
                 yield event.plain_result(
@@ -1398,7 +1436,7 @@ class HindsightConnector(Star):
                 for active_event in list(self.active.values()):
                     if active_event.unified_msg_origin == umo:
                         active_event.get_extra(EVENT_KEY).force = True
-                message = "已安排当前增量提交；进行中的对话会等最终回复后合批。用 /hmem status 查看结果。"
+                message = "已安排提交。用 /hmem status 查看进度。"
             else:
                 status = await self.store.status(umo)
                 if not any(
@@ -1418,36 +1456,51 @@ class HindsightConnector(Star):
                     card = await self._status_card(umo, force_check=action == "check")
                 elif action in {"recent", "find", "pending", "recall"}:
                     if action == "recall" and argument:
-                        raise ValueError(
-                            "用法：/hmem recall [--text]，只查看已有召回快照。"
-                        )
+                        raise ValueError("用法：/hmem recall [--text]")
                     card = await self._inspection_card(umo, action, argument)
                 elif action == "summary":
                     card = await self._summary_card(umo, argument)
                 elif action in {"help", "?"}:
                     card = Card(
                         "记忆快捷操作",
-                        subtitle="仅限 AstrBot 管理员 · 只作用于当前会话",
+                        subtitle="文字版示例  /hmem recent 2 --text",
                         badge="指令帮助",
+                        portrait="notes",
                         sections=[
                             {
                                 "title": "查看状态",
-                                "text": "/hmem 或 /hmem status\n轮数、字符数、空闲进度和提取 / 整合状态。\n/hmem check 立即检查连接与鉴权\n/hmem id 复制当前 UMO 和记忆库 ID",
+                                "commands": [
+                                    ("/hmem status", "查看记忆状态，也可用 /hmem"),
+                                    ("/hmem check", "检查连接与鉴权"),
+                                    ("/hmem id", "查看会话和记忆库 ID"),
+                                ],
                             },
                             {
                                 "title": "查看记忆",
-                                "text": "/hmem recent [页码] 最近记忆\n/hmem find 关键词 文本搜索\n/hmem summary [页码] 已生成的长期摘要",
+                                "commands": [
+                                    ("/hmem recent [页码]", "浏览最近记忆"),
+                                    ("/hmem find 关键词", "搜索记忆"),
+                                    ("/hmem summary [页码]", "查看长期摘要"),
+                                ],
                             },
                             {
                                 "title": "核对材料",
-                                "text": "/hmem pending [页码] 待处理材料\n/hmem recall 最近实际注入的记忆",
+                                "commands": [
+                                    ("/hmem pending [页码]", "查看待处理材料"),
+                                    ("/hmem recall", "查看最近注入的记忆"),
+                                ],
                             },
                             {
                                 "title": "开关与提交",
-                                "text": "/hmem enable（on） 开启 / 恢复\n/hmem disable（off） 暂停并保留数据\n/hmem flush 提交增量\n/hmem retry 重试提取任务\n/hmem refresh 立即刷新摘要（调用模型）",
+                                "commands": [
+                                    ("/hmem enable", "开启记忆（on）"),
+                                    ("/hmem disable", "暂停记忆（off）"),
+                                    ("/hmem flush", "提交增量"),
+                                    ("/hmem retry", "重试提取任务"),
+                                    ("/hmem refresh", "刷新摘要"),
+                                ],
                             },
                         ],
-                        footer="默认本地渲染图片；末尾加 --text 返回文字。\n查看指令不调用生成模型，也不触发记忆采集。",
                     )
                 else:
                     raise ValueError("未知操作。使用 /hmem help 查看指令。")
@@ -1462,6 +1515,8 @@ class HindsightConnector(Star):
 
     async def terminate(self):
         """Stop background work while retaining unsent increments on disk."""
+        routes = self.context.registered_web_apis
+        routes[:] = [route for route in routes if route[1] != self._dashboard]
         for event in list(self.active.values()):
             if state := event.get_extra(EVENT_KEY):
                 state.cancelled = True
@@ -1480,6 +1535,11 @@ class HindsightConnector(Star):
             self.summary_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.summary_task
+        if self.maintenance:
+            running = list(self.maintenance.tasks)
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
         if self.task:
             self.task.cancel()
             with suppress(asyncio.CancelledError):

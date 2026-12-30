@@ -190,7 +190,7 @@ class HindsightClient:
                 "bank_missing": (
                     "API 可达",
                     "当前记忆库尚未创建。",
-                    "首次提交记忆时自动创建，无需为了检测写入测试数据。",
+                    "首次提交记忆时自动创建。",
                 ),
                 "dns": (
                     "域名解析失败",
@@ -210,7 +210,7 @@ class HindsightClient:
                 "connect": (
                     "无法建立连接",
                     "无法连接 API 服务。",
-                    "检查地址、端口、容器路由和防火墙；不一定是 DNS 或证书问题。",
+                    "检查地址、端口、容器路由和防火墙。",
                 ),
                 "connect_timeout": (
                     "连接超时",
@@ -235,7 +235,7 @@ class HindsightClient:
                 "timeout": (
                     "检测超时",
                     "检查未在 3 秒内完成。",
-                    "可能发生在连接或响应阶段；检查网络与服务负载。",
+                    "检查网络与服务负载。",
                 ),
                 "protocol": (
                     "协议异常",
@@ -262,7 +262,7 @@ class HindsightClient:
                 label, detail, hint = (
                     "鉴权失败",
                     "API 拒绝了当前密钥。",
-                    "检查 Hindsight API Key；这里不使用 NewAPI 的模型密钥。",
+                    "检查 Hindsight API Key。",
                 )
             elif code == 403:
                 label, detail, hint = (
@@ -273,8 +273,8 @@ class HindsightClient:
             elif code == 404:
                 label, detail, hint = (
                     "接口不存在",
-                    "收到通用 404，无法确认是 Hindsight 记忆库不存在。",
-                    "检查 API 端口和根地址，通常不要在地址后追加 /v1。",
+                    "统计接口返回 404。",
+                    "检查 API 端口和根地址。",
                 )
             elif code == 429:
                 label, detail, hint = (
@@ -291,7 +291,7 @@ class HindsightClient:
             elif code and 300 <= code < 400:
                 label, detail, hint = (
                     "地址发生重定向",
-                    "服务要求跳转，插件未转发密钥。",
+                    "服务返回了重定向响应。",
                     "填写最终 API 根地址，检查 HTTP/HTTPS 和登录代理。",
                 )
             else:
@@ -419,25 +419,41 @@ class HindsightClient:
         """Close pooled connections."""
         await self.http.aclose()
 
-    async def list_memories(self, bank_id: str, *, query: str = "", page: int = 1):
+    async def list_memories(
+        self,
+        bank_id: str,
+        *,
+        query: str = "",
+        page: int = 1,
+        kind: str = "",
+        limit: int = 5,
+        entity: str = "",
+    ):
         """Read a bounded page without running semantic recall or creating a bank.
 
         Args:
             bank_id: Current UMO's derived bank identity.
             query: Optional literal text search.
-            page: One-based page number, with five results per page.
+            page: One-based page number.
+            kind: Fact type or the failed consolidation filter.
+            limit: Page size for the calling view.
+            entity: Optional entity ID selected in the co-occurrence graph.
 
         Returns:
             The memory page, or an empty page when the bank does not exist.
         """
         params = {
-            "limit": 5,
-            "offset": (page - 1) * 5,
+            "limit": limit,
+            "offset": (page - 1) * limit,
             "time_field": "created_at",
             "state": "valid",
         }
         if query:
             params["q"] = query
+        if kind:
+            params["consolidation_state" if kind == "failed" else "type"] = kind
+        if entity:
+            params["entity_id"] = entity
         try:
             return await self.request(
                 "GET",
