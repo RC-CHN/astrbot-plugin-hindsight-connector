@@ -425,3 +425,67 @@ async def test_full_summary_read_discards_reflect_evidence(summary_service):
     }
     model = await s.manager.read("group", fresh=True)
     assert model["is_stale"] is False and "reflect_response" not in model
+
+
+async def test_missing_stats_never_clears_saved_summary(summary_service):
+    s = summary_service
+    await s.manager.sync("group")
+    s.complete()
+    bank = s.store.bank_id("group")
+    s.requests.clear()
+
+    orig_stats = s.client.stats
+
+    async def empty_stats(_bank):
+        return {}
+
+    s.client.stats = empty_stats
+    try:
+        with pytest.raises(HindsightError):
+            await s.manager.sync("group")
+        assert s.models[bank]["content"]
+        assert not any(path.endswith("/clear") for _, path, _ in s.requests)
+    finally:
+        s.client.stats = orig_stats
+
+
+async def test_group_summary_blocks_mixed_case_participant_mentions(summary_service):
+    s = summary_service
+    scope = "demo:GroupMessage:room"
+    s.config["umo_whitelist"].append(scope)
+    await s.manager.sync(scope)
+    s.complete(
+        scope,
+        reflect_response={
+            "based_on": {"world": [{"text": "participant:demo:170 原始发言"}]}
+        },
+    )
+    model = s.models[s.store.bank_id(scope)]
+    model["content"] = "\n".join(
+        [
+            "【会话】Participant:demo:999 的私事。",
+            "【participant:demo:170】提及 Participant:demo:999。",
+            "【会话】项目正常推进。",
+        ]
+    )
+    result = await s.manager.read(scope, fresh=True)
+    assert summary_excerpt(result).splitlines()[1:] == ["【会话】项目正常推进。"]
+
+
+async def test_failing_removed_sessions_do_not_starve_active_sync(summary_service):
+    s = summary_service
+    for i in range(22):
+        await s.manager._register(f"removed-{i}", True)
+    s.config["umo_whitelist"] = ["active-session"]
+    orig_sync = s.manager.sync
+    synced = []
+
+    async def tracked_sync(umo):
+        synced.append(umo)
+        if umo.startswith("removed-"):
+            raise HindsightError(503)
+        return await orig_sync(umo)
+
+    s.manager.sync = tracked_sync
+    await s.manager.tick()
+    assert "active-session" in synced

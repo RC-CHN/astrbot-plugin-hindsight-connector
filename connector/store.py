@@ -6,7 +6,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiosqlite
 
@@ -51,12 +51,15 @@ class MemoryStore:
                 source_meta TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS pending_turns ON turns (umo, batch_id, created);
+            CREATE INDEX IF NOT EXISTS turns_batch_id ON turns (batch_id);
             CREATE TABLE IF NOT EXISTS batches (
                 id TEXT PRIMARY KEY, umo TEXT NOT NULL, bank_id TEXT NOT NULL, payload TEXT,
                 state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt REAL NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
-                created REAL NOT NULL
+                created REAL NOT NULL, submitted INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS batches_due ON batches (state, next_attempt, created);
+            CREATE INDEX IF NOT EXISTS batches_umo_created ON batches (umo, created DESC);
         """)
         columns = await self.db.execute("PRAGMA table_info(turns)")
         existing = {row["name"] for row in await columns.fetchall()}
@@ -69,6 +72,21 @@ class MemoryStore:
                 await self.db.execute(
                     f"ALTER TABLE turns ADD COLUMN {column} {definition}"
                 )
+        batch_columns = await self.db.execute("PRAGMA table_info(batches)")
+        existing_batch_cols = {row["name"] for row in await batch_columns.fetchall()}
+        if "submitted" not in existing_batch_cols:
+            await self.db.execute("BEGIN IMMEDIATE")
+            try:
+                await self.db.execute(
+                    "ALTER TABLE batches ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0"
+                )
+                await self.db.execute(
+                    "UPDATE batches SET submitted=1 WHERE state IN ('submitted', 'failed', 'retry', 'completed')"
+                )
+                await self.db.commit()
+            except BaseException:
+                await self.db.rollback()
+                raise
         await self.db.execute(
             "INSERT OR IGNORE INTO settings VALUES ('instance_id', ?)",
             (uuid.uuid4().hex[:12],),
@@ -213,31 +231,40 @@ class MemoryStore:
             max_batch_chars: Bound for each frozen document, including labels.
         """
         async with self.lock:
-            await self.db.execute("BEGIN IMMEDIATE")
-            try:
-                cursor = await self.db.execute(
-                    "SELECT s.*, SUM(t.round_count) AS rounds, SUM(t.chars) AS chars FROM scopes s "
-                    "JOIN turns t ON t.umo=s.umo AND t.batch_id IS NULL AND t.chars>0 GROUP BY s.umo"
-                )
-                for scope in await cursor.fetchall():
-                    umo = scope["umo"]
-                    if not enabled(umo) or umo in active:
-                        continue
-                    if not (
-                        scope["force_flush"]
-                        or scope["rounds"] >= rounds
-                        or scope["chars"] >= chars
-                        or now - scope["last_activity"] >= idle_seconds
-                    ):
-                        continue
+            cursor = await self.db.execute(
+                "SELECT s.*, SUM(t.round_count) AS rounds, SUM(t.chars) AS chars FROM scopes s "
+                "JOIN turns t ON t.umo=s.umo AND t.batch_id IS NULL AND t.chars>0 GROUP BY s.umo"
+            )
+            scopes = await cursor.fetchall()
+            for scope in scopes:
+                umo = scope["umo"]
+                if not enabled(umo) or umo in active:
+                    continue
+                if not (
+                    scope["force_flush"]
+                    or scope["rounds"] >= rounds
+                    or scope["chars"] >= chars
+                    or now - scope["last_activity"] >= idle_seconds
+                ):
+                    continue
+                await self.db.execute("BEGIN IMMEDIATE")
+                try:
                     cursor = await self.db.execute(
                         "SELECT * FROM turns WHERE umo=? AND batch_id IS NULL AND chars>0 ORDER BY created, id",
                         (umo,),
                     )
                     pending = await cursor.fetchall()
+                    if not pending:
+                        await self.db.rollback()
+                        continue
                     selected, blocks, origins, size = [], [], [], 0
                     for turn in pending:
-                        origin = json.loads(turn["source_meta"])
+                        try:
+                            origin = json.loads(turn["source_meta"])
+                        except (TypeError, ValueError):
+                            origin = {}
+                        if not isinstance(origin, dict):
+                            origin = {}
                         origin.setdefault(
                             "chat_type",
                             {"GroupMessage": "group", "FriendMessage": "private"}.get(
@@ -253,14 +280,25 @@ class MemoryStore:
                             user_rounds=str(turn["round_count"]),
                         )
                         message_at = origin.get("user_message_at")
-                        if message_at:
-                            local_time = (
-                                datetime.fromisoformat(message_at)
-                                .astimezone(ZoneInfo(origin.get("timezone", "UTC")))
-                                .isoformat()
-                            )
-                            time_label = f"User message at {local_time} ({origin.get('timezone', 'UTC')})"
+                        if isinstance(message_at, str) and message_at:
+                            tz_name = str(origin.get("timezone") or "UTC")
+                            try:
+                                tz = ZoneInfo(tz_name)
+                            except (ValueError, ZoneInfoNotFoundError):
+                                tz_name = "UTC"
+                                tz = UTC
+                            try:
+                                local_time = (
+                                    datetime.fromisoformat(message_at)
+                                    .astimezone(tz)
+                                    .isoformat()
+                                )
+                                time_label = f"User message at {local_time} ({tz_name})"
+                            except (TypeError, ValueError):
+                                origin.pop("user_message_at", None)
+                                time_label = "User message time unknown"
                         else:
+                            origin.pop("user_message_at", None)
                             time_label = "User message time unknown"
                         block = (
                             f"[Conversation increment; chat_type={origin['chat_type']}: {time_label}; "
@@ -377,27 +415,58 @@ class MemoryStore:
                         await self.db.execute(
                             "UPDATE scopes SET force_flush=0 WHERE umo=?", (umo,)
                         )
-                await self.db.commit()
-            except BaseException:
-                await self.db.rollback()
-                raise
+                    await self.db.commit()
+                except Exception:
+                    # Isolate one malformed scope so other sessions still batch.
+                    await self.db.rollback()
+                    continue
+                except BaseException:
+                    await self.db.rollback()
+                    raise
 
-    async def due_jobs(self, now: float):
-        """Read pending submission or status work.
+    async def due_jobs(self, now: float, *, enabled=None, limit: int | None = None):
+        """Read pending submission or status work without loading skipped payloads.
 
         Args:
             now: Current epoch seconds.
+            enabled: Optional predicate filtering enabled scopes before payload load.
+            limit: Optional maximum number of jobs to return.
 
         Returns:
             Due queue entries as dictionaries.
         """
+        if limit is not None and limit <= 0:
+            return []
         async with self.lock:
             cursor = await self.db.execute(
-                "SELECT * FROM batches WHERE state IN ('queued', 'submitted', 'retry') "
+                "SELECT id, umo, bank_id, state, attempts, next_attempt, error, created, submitted "
+                "FROM batches WHERE state IN ('queued', 'submitted', 'retry') "
                 "AND next_attempt<=? ORDER BY next_attempt, created",
                 (now,),
             )
-            return [dict(row) for row in await cursor.fetchall()]
+            jobs = []
+            for row in await cursor.fetchall():
+                if enabled is not None and not enabled(row["umo"]):
+                    continue
+                jobs.append(dict(row))
+                if limit is not None and len(jobs) >= limit:
+                    break
+            queued_ids = [
+                job["id"] for job in jobs if job["state"] == "queued" or enabled is None
+            ]
+            payloads: dict[str, str | None] = {}
+            for start in range(0, len(queued_ids), 500):
+                chunk = queued_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                payload_cursor = await self.db.execute(
+                    f"SELECT id, payload FROM batches WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                for row in await payload_cursor.fetchall():
+                    payloads[row["id"]] = row["payload"]
+            for job in jobs:
+                job["payload"] = payloads.get(job["id"])
+            return jobs
 
     async def update_job(
         self, job_id: str, state: str, *, attempts=0, next_attempt=0, error=""
@@ -411,12 +480,14 @@ class MemoryStore:
             next_attempt: Earliest subsequent polling or retry time.
             error: Sanitized status text, never server bodies.
         """
+        was_submitted = int(state in {"submitted", "failed", "retry", "completed"})
         async with self.lock:
             await self.db.execute("BEGIN IMMEDIATE")
             try:
                 await self.db.execute(
-                    "UPDATE batches SET state=?, attempts=?, next_attempt=?, error=? WHERE id=?",
-                    (state, attempts, next_attempt, error, job_id),
+                    "UPDATE batches SET state=?, attempts=?, next_attempt=?, error=?, "
+                    "submitted=MAX(submitted, ?) WHERE id=?",
+                    (state, attempts, next_attempt, error, was_submitted, job_id),
                 )
                 if state == "completed":
                     await self.db.execute(
@@ -438,7 +509,7 @@ class MemoryStore:
         """
         async with self.lock:
             await self.db.execute(
-                "UPDATE batches SET state=CASE WHEN state='failed' THEN 'retry' ELSE 'queued' END, "
+                "UPDATE batches SET state=CASE WHEN state='failed' OR submitted=1 THEN 'retry' ELSE 'queued' END, "
                 "attempts=0, next_attempt=0, error='' WHERE umo=? AND state IN ('failed', 'blocked')",
                 (umo,),
             )
@@ -517,5 +588,7 @@ class MemoryStore:
 
     async def close(self):
         """Close the database after stopping the background worker."""
-        if self.db:
-            await self.db.close()
+        async with self.lock:
+            if self.db:
+                await self.db.close()
+                self.db = None

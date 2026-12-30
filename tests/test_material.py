@@ -137,3 +137,28 @@ def test_turn_size_is_bounded_even_with_many_context_blocks():
     material, raw = collect_material(candidates, messages, "Done", "t")
     assert sum(len(text) for _, text in material) <= 6000
     assert raw > 6000
+
+
+def test_user_message_survives_many_contexts_and_identity_reminders_are_skipped():
+    reminder = "<system_reminder>User ID: 1, Nickname: Sam\nCurrent datetime: 2026-12-30 10:00</system_reminder>"
+    contexts = [
+        ("context", f"Extra context block #{i} with details.") for i in range(25)
+    ]
+    candidates = [
+        ("user", "Remember my peanut allergy."),
+        ("context", reminder),
+        *contexts,
+    ]
+    messages = [{"role": "user", "content": [text for _, text in candidates]}]
+    messages[0]["content"] = [{"type": "text", "text": text} for _, text in candidates]
+    messages.append({"role": "assistant", "content": "Noted."})
+    material, _ = collect_material(
+        candidates,
+        messages,
+        "Noted.",
+        "turn-guard",
+        source_metadata={"chat_type": "group", "participant_id": "participant:p:1"},
+    )
+    combined = "\n".join(text for _, text in material)
+    assert "Remember my peanut allergy." in combined
+    assert "Current datetime:" not in combined

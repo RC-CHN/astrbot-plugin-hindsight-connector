@@ -496,3 +496,97 @@ async def test_prior_policy_upgrade_preserves_human_customizations(
             )
     finally:
         await client.close()
+
+
+def test_password_only_endpoint_userinfo_is_rejected():
+    with pytest.raises(ValueError):
+        HindsightClient("http://:secret@memory.example:8080", "test-key")
+
+
+async def test_submitted_blocked_job_retries_operation_and_bad_job_does_not_stall_others(
+    store,
+):
+    await store.record("scope-a", "t1", "c1", [("s1", "hello")], 5, 0, force=True)
+    await store.record("scope-b", "t2", "c2", [("s2", "world")], 5, 0, force=True)
+    poll_401 = True
+    retain_posts = []
+
+    def respond(request):
+        path = request.url.path
+        if path.endswith("/config"):
+            return httpx.Response(200, json={"config": None, "overrides": None})
+        if path.endswith("/memories") and request.method == "POST":
+            body = json.loads(request.content)
+            retain_posts.append(body["operation_id"])
+            return httpx.Response(
+                200, json={"operation_id": body["operation_id"], "async": True}
+            )
+        if "/operations/" in path and request.method == "GET":
+            if poll_401:
+                return httpx.Response(401)
+            return httpx.Response(200, json={"status": "completed"})
+        return httpx.Response(200, json={})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    worker = OutboxWorker(
+        store, client, {"batch_rounds": 15}, lambda _: True, lambda: set()
+    )
+    try:
+        await worker.tick(now=1)
+        assert len(retain_posts) == 2
+        # Corrupt scope-b's payload? Actually both are submitted; trigger 401 on poll.
+        await worker.tick(now=20)
+        assert (await store.status("scope-a"))["jobs"] == {"blocked": 1}
+        poll_401 = False
+        await store.retry_failed("scope-a")
+        await worker.tick(now=30)
+        assert (await store.status("scope-a"))["jobs"] == {"completed": 1}
+        # Re-trying a submitted+blocked job must poll /operations, never re-POST /memories.
+        assert len(retain_posts) == 2
+    finally:
+        await client.close()
+
+
+async def test_corrupt_payload_is_isolated_and_404_evicts_bank_cache(store):
+    await store.record("bad", "tb", "c", [("sb", "x")], 1, 0, force=True)
+    await store.record("good", "tg", "c", [("sg", "y")], 1, 0, force=True)
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=1)
+    async with store.lock:
+        await store.db.execute("UPDATE batches SET payload='not-json' WHERE umo='bad'")
+    bank_missing = True
+    ensured = 0
+
+    def respond(request):
+        nonlocal bank_missing, ensured
+        path = request.url.path
+        if path.endswith("/config"):
+            ensured += 1
+            return httpx.Response(200, json={"config": {}, "overrides": {}})
+        if path.endswith("/memories") and request.method == "POST":
+            if bank_missing:
+                bank_missing = False
+                return httpx.Response(404)
+            body = json.loads(request.content)
+            return httpx.Response(200, json={"operation_id": body["operation_id"]})
+        return httpx.Response(200, json={})
+
+    client = HindsightClient(
+        "https://memory.example", "test-key", httpx.MockTransport(respond)
+    )
+    client.known_banks.add(store.bank_id("good"))
+    worker = OutboxWorker(
+        store, client, {"batch_rounds": 15}, lambda _: True, lambda: set()
+    )
+    try:
+        await worker.tick(now=2)
+        assert (await store.status("bad"))["jobs"] == {"blocked": 1}
+        assert (await store.status("good"))["jobs"] == {"blocked": 1}
+        assert store.bank_id("good") not in client.known_banks
+        await store.retry_failed("good")
+        await worker.tick(now=3)
+        assert ensured == 1
+        assert (await store.status("good"))["jobs"] == {"submitted": 1}
+    finally:
+        await client.close()

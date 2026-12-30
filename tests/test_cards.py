@@ -53,5 +53,7 @@ def test_card_render_and_plain_text_share_data(tmp_path):
 
 def test_display_time_handles_missing_or_invalid_values():
     assert display_time(None) == "时间未知"
+    assert display_time(False) == "时间未知"
+    assert display_time(True) == "时间未知"
     assert display_time("not a timestamp") == "时间未知"
     assert "10-08" in display_time("2026-10-08T10:00:00Z")

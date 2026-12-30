@@ -168,3 +168,22 @@ async def test_failed_model_review_does_not_block_opted_in_bank_recovery(
     report = (await cleanup.handle("chat", "maintenance", {}))["history"][0]
     assert report["review_errors"] > 0
     assert report["recovered"] == 12 and report["archived"] == 0
+
+
+async def test_reversed_duplicate_order_preserves_canonical_peer(bank):
+    plugin, facts, ids, _ = bank
+    cleanup = Maintenance(plugin)
+    await cleanup.handle("chat", "scan", {})
+    await asyncio.gather(*cleanup.tasks)
+    first = await cleanup.handle("chat", "maintenance", {})
+    assert [item["id"] for item in first["items"]] == [ids[1]]
+    assert first["items"][0]["peer"] == ids[0]
+
+    # Reverse bank iteration order so ids[1] is returned before ids[0] on scan 2.
+    reversed_facts = {k: facts[k] for k in reversed(list(facts))}
+    facts.clear()
+    facts.update(reversed_facts)
+    await cleanup.handle("chat", "scan", {})
+    await asyncio.gather(*cleanup.tasks)
+    second = await cleanup.handle("chat", "maintenance", {})
+    assert [item["id"] for item in second["items"]] == [ids[1]]

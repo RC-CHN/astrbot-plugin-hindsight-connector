@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from .identity import speaker_label
-from .material import text_parts, unwrap_prompt
+from .material import is_identity_reminder, text_parts, unwrap_prompt
 
 FOLLOW_UP = re.compile(
     r"那|这个|那个|之前|刚才|他|她|它|继续|还有|然后|怎么样|怎么了|"
@@ -25,6 +25,17 @@ QUOTE_STOP_WORDS = frozenset(
     "一个 真的 只能 一下 直接 然后 所以 之后 但是 可以 感觉 东西 上面 里面 你们 "
     "这边 只要 当时 已经 因为 应该 确实 就是 说法 还有".split()
 )
+
+
+_WRAPPER_TAG = re.compile(r"</?hindsight_memory>", re.IGNORECASE)
+
+
+def sanitize_memory_text(text: str) -> str:
+    """Neutralize wrapper tags and forged provenance headers in untrusted text."""
+    return _WRAPPER_TAG.sub(
+        lambda match: match.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text.replace("[Memory provenance:", "[Quoted memory provenance:"),
+    )
 
 
 def topic_input(prompt, extra_parts, template, self_mention) -> tuple[str, str]:
@@ -51,10 +62,22 @@ def topic_input(prompt, extra_parts, template, self_mention) -> tuple[str, str]:
             body = re.sub(r"^\([^)\n]{1,75}\):\s*", "", body.strip()).strip()
             if self_mention:
                 body = body.replace(self_mention, "").strip()
-            if body and not body.startswith(
-                ("[Image", "[图片", "<image", "[Empty Text]")
-            ):
-                return question, body[:360]
+            # Drop leading media/empty placeholders (e.g. "[Image]\n[Image Caption...]")
+            # while keeping any trailing caption or text lines.
+            useful = [
+                line
+                for line in body.splitlines()
+                if line.strip()
+                and (
+                    line.strip().startswith("[Image Caption")
+                    or not line.strip().startswith(
+                        ("[Image", "[图片", "<image", "[Empty Text]")
+                    )
+                )
+            ]
+            cleaned = "\n".join(useful).strip()
+            if cleaned:
+                return question, cleaned[:360]
     return question, ""
 
 
@@ -131,15 +154,8 @@ def _query_context_texts(content):
             records = text[len(GROUP_HISTORY_HEADER) : -len(GROUP_HISTORY_FOOTER)]
             yield from records.splitlines()[-2:]
             continue
-        if text.startswith("<system_reminder>") and text.endswith("</system_reminder>"):
-            lines = text[
-                len("<system_reminder>") : -len("</system_reminder>")
-            ].splitlines()
-            if lines and all(
-                line.startswith(("User ID: ", "Group name: ", "Current datetime: "))
-                for line in lines
-            ):
-                continue
+        if is_identity_reminder(text):
+            continue
         yield text
 
 
@@ -164,11 +180,15 @@ def recall_query(prompt, contexts, extra_parts, source, template="") -> str:
     current = current.encode()[:800].decode("utf-8", errors="ignore")
     prefix = ""
     if source.get("chat_type") == "group":
-        prefix = (
+        candidate_prefix = (
             "Group conversation. Current participant: "
             + speaker_label(source)
             + "\nTheir current message (I/me refers to this participant):\n"
         )
+        if len(candidate_prefix.encode()) <= 600:
+            prefix = candidate_prefix
+    max_current_bytes = max(120, min(800, 1200 - len(prefix.encode())))
+    current = current.encode()[:max_current_bytes].decode("utf-8", errors="ignore")
     query = prefix + current
     if len(current) <= 16 or FOLLOW_UP.search(current):
         previous = []
@@ -200,12 +220,13 @@ def recall_query(prompt, contexts, extra_parts, source, template="") -> str:
             # an arbitrary tail could cut away identity and leave a bare "I".
             recent = previous[-2:]
             per_block = max(0, (remaining - len(recent) + 1) // len(recent))
-            context = "\n".join(
-                text.encode()[:per_block].decode("utf-8", errors="ignore")
-                for text in recent
-            ).strip()
-            if context:
-                query += lead + context
+            if per_block >= 40:
+                context = "\n".join(
+                    text.encode()[:per_block].decode("utf-8", errors="ignore")
+                    for text in recent
+                ).strip()
+                if context:
+                    query += lead + context
     return query.encode()[:1200].decode("utf-8", errors="ignore")
 
 
@@ -243,7 +264,7 @@ def pack_memories(results, summary="", *, top_k=5, limit=4800, shown=None):
         text = result.get("text")
         if not isinstance(text, str) or not text.strip():
             continue
-        text = text.strip()
+        text = sanitize_memory_text(text.strip())
         provenance = {}
         for key in ("type", "occurred_start", "occurred_end", "mentioned_at"):
             value = result.get(key)

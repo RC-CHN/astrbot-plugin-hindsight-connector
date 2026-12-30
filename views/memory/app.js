@@ -46,17 +46,22 @@ const esc = (value) =>
   );
 const count = (n) => Number(n || 0).toLocaleString("zh-CN");
 function date(v, timeZone) {
-  if (!v) return "暂无";
+  if (v === null || v === undefined || v === "" || typeof v === "boolean")
+    return "暂无";
   const d = new Date(typeof v === "number" ? v * 1000 : v);
   if (!Number.isFinite(+d)) return "暂无";
-  return d.toLocaleString("zh-CN", {
-    timeZone,
+  const opts = {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
-  });
+  };
+  try {
+    return d.toLocaleString("zh-CN", timeZone ? { ...opts, timeZone } : opts);
+  } catch {
+    return d.toLocaleString("zh-CN", opts);
+  }
 }
 const kindNames = { world: "事实", experience: "经历", observation: "观察" };
 const types = Object.keys(kindNames);
@@ -435,7 +440,8 @@ function showTip(event) {
 for (const e of ["pointerover", "focusin"]) app.addEventListener(e, showTip);
 for (const e of ["pointerout", "focusout"])
   app.addEventListener(e, (ev) => {
-    if (ev.target.matches("[data-when]")) $(".tip").hidden = true;
+    const tip = $(".tip");
+    if (tip && ev.target.matches("[data-when]")) tip.hidden = true;
   });
 function progress(label, actual, max) {
   return `<div class="between"><span>${label}</span><b>${count(
@@ -922,13 +928,13 @@ function bindGraph(svg, points, map, links, w, h) {
 }
 
 function recallOutput(r) {
-  if (!r?.sources?.facts) return empty("还没有召回快照");
-  const f = r.sources.facts || {},
-    summary = r.sources.summary;
+  if (!r?.at && !r?.sources?.facts) return empty("还没有召回快照");
+  const f = r.sources?.facts || {},
+    summary = r.sources?.summary;
   const timings = [
     ["主题检索", f.topic],
     ["上下文检索", f.context],
-    ["普通召回", f.topic ? null : f],
+    ["普通召回", !f.topic && f.status ? f : null],
     ["会话摘要", summary],
   ].filter(([, v]) => v);
   const max = Math.max(1, ...timings.map(([, v]) => v.elapsed_ms || 0));

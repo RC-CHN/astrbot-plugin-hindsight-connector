@@ -7,6 +7,7 @@ from collections import OrderedDict
 
 from .client import HindsightError
 from .identity import source_identity
+from .recall import sanitize_memory_text
 
 MODEL_ID = "astrbot-session-summary"
 PARTICIPANT_ID = re.compile(r"participant:[\w.~%-]+:[\w.~%-]+", re.ASCII)
@@ -87,13 +88,14 @@ def _group_chat_content(content, reflection) -> str:
         if not entry:
             continue
         subject, body = entry.groups()
+        body_lower = body.lower()
         if subject == "会话":
-            if "participant:" in body:
+            if "participant:" in body_lower:
                 continue
         elif subject not in known:
             continue
         mentions = PARTICIPANT_ID.findall(body)
-        if len(mentions) != body.count("participant:") or not known.issuperset(
+        if len(mentions) != body_lower.count("participant:") or not known.issuperset(
             mentions
         ):
             continue
@@ -115,7 +117,9 @@ class SummaryManager:
         self.lock = asyncio.Lock()
         self.errors = OrderedDict()
         self.cache = OrderedDict()
+        self._cache_gen: dict[str, int] = {}
         self.cursor = 0
+        self.removed_cursor = 0
 
     def wanted(self, umo: str) -> bool:
         """Check both the feature switch and exact session whitelist."""
@@ -156,7 +160,7 @@ class SummaryManager:
                 params={"detail": "full"},
             )
         except HindsightError as exc:
-            if exc.status == 404:
+            if exc.status == 404 and exc.kind != "proxy_404":
                 return None
             raise
         if model.get("id") != MODEL_ID or model.get("bank_id") != self.store.bank_id(
@@ -206,10 +210,30 @@ class SummaryManager:
                 "DELETE FROM summary_rebuilds WHERE origin=? AND umo=?",
                 (self.origin, umo),
             )
-        self.cache.pop(umo, None)
+        self._invalidate_cache(umo)
         return result
 
-    def _remember(self, umo: str, model):
+    @staticmethod
+    def _validated_node_count(stats, bank_id: str) -> int | None:
+        """Return a confirmed non-negative node count for bank_id, or None."""
+        if not isinstance(stats, dict):
+            return None
+        if "bank_id" in stats and stats["bank_id"] != bank_id:
+            return None
+        total = stats.get("total_nodes")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            return None
+        return total
+
+    def _invalidate_cache(self, umo: str):
+        self._cache_gen[umo] = self._cache_gen.get(umo, 0) + 1
+        self.cache.pop(umo, None)
+
+    def _remember(self, umo: str, model, *, gen: int | None = None):
+        if gen is None:
+            self._cache_gen[umo] = self._cache_gen.get(umo, 0) + 1
+        elif self._cache_gen.get(umo, 0) != gen:
+            return
         self.cache[umo] = (time.monotonic(), model)
         self.cache.move_to_end(umo)
         if len(self.cache) > 128:
@@ -222,16 +246,21 @@ class SummaryManager:
         cached = self.cache.get(umo)
         if not fresh and cached and time.monotonic() - cached[0] < 60:
             return cached[1]
-        model, stats = await asyncio.gather(
-            self._get(umo), self.client.stats(self.store.bank_id(umo))
-        )
-        # A deleted/empty Bank must never feed an old summary back into chat.
-        if not stats.get("total_nodes"):
+        gen = self._cache_gen.get(umo, 0)
+        bank_id = self.store.bank_id(umo)
+        model, stats = await asyncio.gather(self._get(umo), self.client.stats(bank_id))
+        # Require confirmed positive node count before feeding a summary to chat.
+        total_nodes = self._validated_node_count(stats, bank_id)
+        if total_nodes is None or total_nodes == 0:
             model = None
-        if self.wanted(umo):
-            self._remember(umo, model)
-            return model
-        return None
+        if not self.wanted(umo):
+            return None
+        if self._cache_gen.get(umo, 0) != gen:
+            newer = self.cache.get(umo)
+            return newer[1] if newer else None
+        if total_nodes is not None:
+            self._remember(umo, model, gen=gen)
+        return model
 
     async def sync(self, umo: str):
         """Create/update our model or pause it, serializing lifecycle mutations."""
@@ -269,12 +298,20 @@ class SummaryManager:
                         },
                     )
             await self._register(umo, False)
-            self.cache.pop(umo, None)
+            self._invalidate_cache(umo)
             return None
-        stats = await self.client.stats(self.store.bank_id(umo))
-        if not stats.get("total_nodes"):
+        bank_id = self.store.bank_id(umo)
+        stats = await self.client.stats(bank_id)
+        total_nodes = self._validated_node_count(stats, bank_id)
+        if total_nodes is None:
+            # Never clear a saved summary when stats could not confirm an empty bank.
+            if model is not None:
+                raise HindsightError(kind="invalid_response")
+            return None
+        if total_nodes == 0:
             if model and model.get("content"):
                 await self.client.request("POST", self.path(umo) + "/clear")
+            self._invalidate_cache(umo)
             self._remember(umo, None)
             return None
         # Register before sending a creation request so lost acknowledgements and
@@ -294,7 +331,7 @@ class SummaryManager:
                 if exc.status != 409:
                     raise
                 created = None
-            self.cache.pop(umo, None)
+            self._invalidate_cache(umo)
             return created
         updates = {
             k: v
@@ -326,19 +363,19 @@ class SummaryManager:
                     )
                 operation = await self.active_operation(umo)
                 if operation:
-                    self.cache.pop(umo, None)
+                    self._invalidate_cache(umo)
                     return None
                 await self._queue_rebuild(umo)
                 await self.client.request("POST", self.path(umo) + "/clear")
                 updates["trigger"] = desired["trigger"]
             await self.client.request("PATCH", self.path(umo), updates)
-            self.cache.pop(umo, None)
+            self._invalidate_cache(umo)
         else:
             self._remember(umo, model)
         return await self._rebuild(umo)
 
     async def tick(self):
-        """Reconcile a bounded, rotating pass; removed sessions are paused first."""
+        """Reconcile a bounded, rotating pass without starving active sessions."""
         if not self.client:
             return
         registered = await self.registered()
@@ -350,15 +387,27 @@ class SummaryManager:
         )
         removed = sorted(registered - desired)
         active = sorted(desired)
-        if active:
+        removed_budget = 10 if active else 20
+        if removed:
+            start = self.removed_cursor % len(removed)
+            removed = removed[start:] + removed[:start]
+            removed_batch = removed[:removed_budget]
+            self.removed_cursor += len(removed_batch)
+        else:
+            removed_batch = []
+        active_budget = 20 - len(removed_batch)
+        if active and active_budget > 0:
             start = self.cursor % len(active)
             active = active[start:] + active[:start]
-            self.cursor += max(1, 20 - len(removed))
-        for umo in (removed + active)[:20]:
+            active_batch = active[:active_budget]
+            self.cursor += len(active_batch)
+        else:
+            active_batch = []
+        for umo in removed_batch + active_batch:
             try:
                 await self.sync(umo)
-            except HindsightError:
-                # errors is safe to display; retry configuration sync, not Reflect.
+            except (HindsightError, TypeError, ValueError, AttributeError, KeyError):
+                # errors is safe to display; isolate malformed data per session.
                 continue
 
     async def latest_operation(self, umo: str):
@@ -399,16 +448,28 @@ class SummaryManager:
         """Explicitly enqueue one refresh, respecting scope and in-flight work."""
         if not self.client or not self.wanted(umo):
             raise ValueError("请先启用当前会话记忆和插件的“定期总结”。")
-        # sync has its own lock; serialize the subsequent check+POST as well.
-        created = await self.sync(umo)
         async with self.lock:
+            try:
+                created = await self._sync(umo)
+                self.errors.pop(umo, None)
+            except HindsightError as exc:
+                self.errors[umo] = str(exc)
+                self.errors.move_to_end(umo)
+                if len(self.errors) > 128:
+                    self.errors.popitem(last=False)
+                raise
             if not self.wanted(umo):
                 raise ValueError("当前会话已停用。")
             if created:
                 return created
-            if not (await self.client.stats(self.store.bank_id(umo))).get(
-                "total_nodes"
-            ):
+            bank_id = self.store.bank_id(umo)
+            stats = await self.client.stats(bank_id)
+            total_nodes = self._validated_node_count(stats, bank_id)
+            if total_nodes is None:
+                if stats == {}:
+                    raise ValueError("当前记忆库为空；有记忆后会自动建立总结。")
+                raise HindsightError(kind="invalid_response")
+            if total_nodes == 0:
                 raise ValueError("当前记忆库为空；有记忆后会自动建立总结。")
             operation = await self.active_operation(umo)
             if operation:
@@ -416,8 +477,27 @@ class SummaryManager:
                     "operation_id": operation.get("id"),
                     "status": operation["status"],
                 }
+            # If _sync deferred a prompt update while an earlier job finished,
+            # complete that prompt sync instead of refreshing with the old prompt.
+            model = await self._get(umo)
+            if (
+                model
+                and model.get("source_query")
+                != summary_settings(self.config)["source_query"]
+            ):
+                rebuilt = await self._sync(umo)
+                if rebuilt:
+                    return rebuilt
+                operation = await self.active_operation(umo)
+                if operation:
+                    return {
+                        "operation_id": operation.get("id"),
+                        "status": operation["status"],
+                    }
+            if not self.wanted(umo):
+                raise ValueError("当前会话已停用。")
             result = await self.client.request("POST", self.path(umo) + "/refresh")
-            self.cache.pop(umo, None)
+            self._invalidate_cache(umo)
             return result
 
 
@@ -436,7 +516,7 @@ def summary_excerpt(model, limit: int = 1200) -> str:
     text = model.get("_chat_content", model.get("content"))
     if not isinstance(text, str) or not text.strip():
         return ""
-    text = text.strip()
+    text = sanitize_memory_text(text.strip())
     stamp = str(model.get("last_refreshed_at") or "unknown")[:40]
     stale = "; newer memories exist" if model.get("is_stale") else ""
     if model.get("last_refresh_failed_at"):

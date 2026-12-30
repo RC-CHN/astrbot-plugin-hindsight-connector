@@ -44,7 +44,9 @@ class HindsightClient:
         if (
             url.scheme not in {"http", "https"}
             or not url.netloc
-            or url.username
+            or url.username is not None
+            or url.password is not None
+            or "@" in url.netloc
             or url.query
             or url.fragment
         ):
@@ -83,8 +85,16 @@ class HindsightClient:
         Raises:
             HindsightError: On transport, HTTP or invalid JSON failures.
         """
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+        ):
+            raise HindsightError(kind="invalid_request")
         try:
             response = await self.http.request(method, path, json=body, params=params)
+        except httpx.InvalidURL:
+            raise HindsightError(kind="invalid_request") from None
         except httpx.HTTPError as exc:
             kinds = {
                 httpx.ConnectTimeout: "connect_timeout",
@@ -118,21 +128,27 @@ class HindsightClient:
             # Recognize only the exact bank-specific response. A proxy's generic
             # 404 must never appear as a healthy, not-yet-created memory bank.
             parts = path.split("/")
-            if (
-                response.status_code == 404
-                and len(parts) == 6
-                and parts[1:4] == ["v1", "default", "banks"]
-            ):
-                try:
-                    body = response.json()
-                    if (
-                        isinstance(body, dict)
-                        and body.get("detail")
-                        == f"Bank '{unquote(parts[4])}' not found"
-                    ):
-                        kind = "bank_missing"
-                except ValueError:
-                    pass
+            if response.status_code == 404:
+                content_type = (
+                    response.headers.get("content-type", "")
+                    .partition(";")[0]
+                    .strip()
+                    .lower()
+                )
+                if content_type.startswith("text/html"):
+                    kind = "proxy_404"
+                elif len(parts) >= 5 and parts[1:4] == ["v1", "default", "banks"]:
+                    try:
+                        body = response.json()
+                        if (
+                            isinstance(body, dict)
+                            and body.get("detail")
+                            == f"Bank '{unquote(parts[4])}' not found"
+                        ):
+                            kind = "bank_missing"
+                            self.known_banks.discard(unquote(parts[4]))
+                    except ValueError:
+                        pass
             raise HindsightError(response.status_code, kind=kind)
         try:
             result = response.json() if response.content else {}
@@ -162,7 +178,13 @@ class HindsightClient:
             "http_status": 200,
             "stats": {},
             "endpoint": str(
-                self.http.base_url.copy_with(path="/", query=None, fragment=None)
+                self.http.base_url.copy_with(
+                    username=None,
+                    password=None,
+                    path="/",
+                    query=None,
+                    fragment=None,
+                )
             ),
         }
         try:
@@ -314,13 +336,15 @@ class HindsightClient:
             bank_id: Plugin-derived isolated bank identifier.
             label: Human-readable source label.
         """
+        if not bank_id or bank_id in {".", ".."} or "/" in bank_id:
+            raise HindsightError(kind="invalid_request")
         if bank_id in self.known_banks:
             return
         path = f"/v1/default/banks/{quote(bank_id, safe='')}"
         try:
             data = await self.request("GET", path + "/config")
         except HindsightError as exc:
-            if exc.status != 404:
+            if exc.status != 404 or exc.kind == "proxy_404":
                 raise
             await self.request(
                 "PUT",
@@ -332,8 +356,10 @@ class HindsightClient:
                 },
             )
         else:
-            config = data.get("config", {})
-            overrides = data.get("overrides", {})
+            config = data.get("config")
+            overrides = data.get("overrides")
+            config = config if isinstance(config, dict) else {}
+            overrides = overrides if isinstance(overrides, dict) else {}
             legacy = (
                 overrides.get("retain_mission") == LEGACY_RETAIN_MISSION
                 and config.get("retain_extraction_mode") == "concise"
@@ -462,6 +488,7 @@ class HindsightClient:
             )
         except HindsightError as exc:
             if exc.status == 404:
+                self.known_banks.discard(bank_id)
                 return {"items": [], "total": 0}
             raise
 
@@ -480,5 +507,6 @@ class HindsightClient:
             )
         except HindsightError as exc:
             if exc.status == 404:
+                self.known_banks.discard(bank_id)
                 return {}
             raise

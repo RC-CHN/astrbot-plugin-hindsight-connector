@@ -35,6 +35,19 @@ def unwrap_prompt(text: str, template: str) -> str:
     return original if template.replace("{{prompt}}", original) == text else text
 
 
+def is_identity_reminder(text: str) -> bool:
+    """Detect AstrBot's per-turn identity/time boilerplate reminder."""
+    if not (
+        text.startswith("<system_reminder>") and text.endswith("</system_reminder>")
+    ):
+        return False
+    lines = text[len("<system_reminder>") : -len("</system_reminder>")].splitlines()
+    return bool(lines) and all(
+        line.startswith(("User ID: ", "Group name: ", "Current datetime: "))
+        for line in lines
+    )
+
+
 def text_parts(content: Any) -> list[str]:
     """Extract ordinary text parts, excluding temporary and recalled material.
 
@@ -143,6 +156,10 @@ def collect_material(
                 text = unwrap_prompt(text, prompt_template)
                 if not text.strip():
                     continue
+            elif is_identity_reminder(text):
+                # Current speaker identity and timestamps are already captured
+                # in structured metadata; omit repeating boilerplate reminders.
+                continue
             # Context blocks can reappear across turns; user utterances are occurrences.
             source = (
                 f"context:{hashlib.sha256(text.encode()).hexdigest()}"
@@ -180,19 +197,81 @@ def collect_material(
     if not eligible:
         return [], original_chars
 
-    # Reserve space for the final answer and divide input budget fairly among blocks.
+    # Reserve space for the final answer and protect user messages from being
+    # starved by a large number of additional context blocks.
     has_answer = eligible[-1][0].endswith(":answer")
-    input_count = len(eligible) - int(has_answer)
-    answer_budget = min(2400, limit // 2) if has_answer and input_count else limit
+    input_end = len(eligible) - int(has_answer)
+    answer_budget = min(2400, limit // 2) if has_answer and input_end else limit
     input_budget = limit - answer_budget if has_answer else limit
-    result = []
-    for key, label, text in eligible:
-        budget = (
-            answer_budget
-            if key.endswith(":answer")
-            else input_budget // max(1, input_count)
+
+    user_indices = [
+        i for i in range(input_end) if not eligible[i][0].startswith("context:")
+    ]
+    context_indices = [
+        i for i in range(input_end) if eligible[i][0].startswith("context:")
+    ]
+    budgets: dict[int, int] = {}
+    if has_answer:
+        budgets[len(eligible) - 1] = answer_budget
+    if user_indices and context_indices:
+        # Allocate user messages first (at least half of input_budget, plus any
+        # headroom not needed by compact context blocks) so they are never dropped.
+        context_need = sum(
+            len(eligible[i][1]) + len(compact_text(eligible[i][2], input_budget))
+            for i in context_indices
         )
-        if budget - len(label) >= 80:
+        user_pool = min(
+            input_budget,
+            max(input_budget // 2, input_budget - context_need),
+        )
+        per_user = user_pool // len(user_indices)
+        user_used = 0
+        for i in user_indices:
+            _, label, text = eligible[i]
+            budgets[i] = per_user
+            body_budget = per_user - len(label)
+            if body_budget >= 80 or (
+                body_budget > 0 and len(compact_text(text, body_budget)) <= body_budget
+            ):
+                user_used += len(label) + len(compact_text(text, body_budget))
+        remaining_context = max(0, input_budget - user_used)
+        per_context = remaining_context // len(context_indices)
+        if per_context < 80 + max(len(eligible[i][1]) for i in context_indices):
+            leftover = remaining_context
+            for i in context_indices:
+                _, label, text = eligible[i]
+                full_len = len(label) + len(compact_text(text, max(0, leftover)))
+                min_needed = min(full_len, len(label) + 80)
+                if leftover < min_needed or min_needed <= len(label):
+                    budgets[i] = 0
+                    continue
+                slot = (
+                    full_len
+                    if full_len <= leftover
+                    else min(leftover, max(min_needed, leftover // 2))
+                )
+                budgets[i] = slot
+                leftover -= len(label) + len(compact_text(text, slot - len(label)))
+        else:
+            for i in context_indices:
+                budgets[i] = per_context
+    elif user_indices:
+        per_user = input_budget // len(user_indices)
+        for i in user_indices:
+            budgets[i] = per_user
+    elif context_indices:
+        per_context = input_budget // len(context_indices)
+        for i in context_indices:
+            budgets[i] = per_context
+
+    result = []
+    for idx, (key, label, text) in enumerate(eligible):
+        budget = budgets.get(idx, 0)
+        body_budget = budget - len(label)
+        if body_budget <= 0:
+            continue
+        compacted = compact_text(text, body_budget)
+        if body_budget >= 80 or len(compacted) == len(compact_text(text, limit)):
             # Never cut identity labels while folding or truncating the body.
-            result.append((key, label + compact_text(text, budget - len(label))))
+            result.append((key, label + compacted))
     return result, original_chars

@@ -1,6 +1,7 @@
 """Local, bounded memory cards with a readable text fallback."""
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -35,6 +36,8 @@ def display_time(value) -> str:
     Returns:
         A compact, readable timestamp, or a placeholder when unavailable.
     """
+    if isinstance(value, bool):
+        return "时间未知"
     try:
         moment = (
             datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -461,6 +464,9 @@ def render_card(card: Card, path: Path, get_font):
             )
             y += 36
     path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(path, format="PNG", optimize=True)
+    path.parent.chmod(0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        canvas.save(handle, format="PNG", optimize=True)
     path.chmod(0o600)
     canvas.close()

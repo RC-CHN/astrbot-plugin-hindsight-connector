@@ -292,3 +292,18 @@ async def test_resume_keeps_bank_and_restarts_idle_without_replaying_history(sto
     await store.prepare_batches(enabled=lambda _: True, active=set(), now=11800)
     assert len(await store.due_jobs(11800)) == 1
     assert store.bank_id("scope") == bank
+
+
+async def test_corrupt_source_meta_does_not_block_other_scopes(store):
+    await add_turn(store, 1, umo="bad-tz", now=0)
+    await add_turn(store, 2, umo="good", now=0)
+    async with store.lock:
+        await store.db.execute(
+            "UPDATE turns SET source_meta=? WHERE umo='bad-tz'",
+            (
+                '{"user_message_at":"2026-10-08T00:00:00+00:00","timezone":"Invalid/Zone"}',
+            ),
+        )
+    await store.prepare_batches(enabled=lambda _: True, active=set(), now=2000)
+    jobs = await store.due_jobs(2000)
+    assert {job["umo"] for job in jobs} == {"bad-tz", "good"}
