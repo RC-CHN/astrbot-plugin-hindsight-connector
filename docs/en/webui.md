@@ -8,7 +8,7 @@ Sign in as the AstrBot Dashboard administrator. Under **Plugins**, open **Hindsi
 | --- | --- |
 | 记忆概览 · Overview | Switch between 7 and 30 days of writes in UTC. Hover or tap a bar for daily counts. Select a type to browse its records, or expand the summary and pending queue. |
 | 记忆浏览 · Browse | Search by text, filter by type or failed consolidation, then follow an observation through supporting facts to a stored source excerpt. |
-| 关联图谱 · Graph | Select an entity to see co-occurrences, then open the associated memories. Narrow screens show fewer nodes. |
+| 关联图谱 · Graph | Select an entity to see co-occurrences, then open the associated memories. Drag a node to pin it or focus it and use the arrow keys. Drag the background to pan and use the plus and minus buttons to zoom. 复位 resets the layout and camera. Positions last until you leave the tab or switch sessions. |
 | 召回测试 · Recall | Try a question with optional context and speaker information. Compare search timings, selected records and packed text. The last chat snapshot remains available separately. |
 | 定时清理 · Scheduled cleanup | Preview candidates, inspect sources, configure a session schedule and review past runs. |
 

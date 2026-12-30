@@ -1072,9 +1072,64 @@ article p {
 #map svg {
   display: block;
   width: 100%;
+  border-radius: inherit;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y pinch-zoom;
+  cursor: grab;
+}
+.graph-body {
+  min-width: 0;
+}
+.graph-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.graph-tools .row {
+  gap: 4px;
+  margin-left: auto;
+}
+.graph-tools button {
+  padding: 6px 9px;
+  font-size: 13px;
+  border-radius: 10px;
+}
+.graph-tools .ico {
+  width: 17px;
+  height: 17px;
+}
+#zoomLevel {
+  width: 44px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 650;
+}
+#resetGraph {
+  margin-left: 5px;
+  color: var(--brand);
+}
+#map svg.zoomed,
+#map .point {
+  touch-action: none;
+}
+#map svg.dragging,
+#map svg.dragging .point {
+  cursor: grabbing;
+}
+#map line {
+  stroke: var(--muted);
+  opacity: 0.18;
+}
+#map line.related {
+  stroke: var(--aqua);
+  opacity: 0.65;
 }
 #neighbors {
-  max-height: 590px;
+  max-height: 635px;
   overflow: auto;
   padding: 5px 8px;
 }
@@ -1100,7 +1155,17 @@ article p {
   color: var(--brand);
 }
 .point {
-  cursor: pointer;
+  cursor: grab;
+  fill: #183652;
+}
+.point[aria-pressed="true"] {
+  fill: white;
+}
+.point[aria-pressed="true"] circle:last-of-type {
+  fill: var(--navy);
+}
+.point[aria-pressed="false"] .halo {
+  display: none;
 }
 .point:hover circle,
 .point:focus-visible circle {

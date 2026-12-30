@@ -9,6 +9,9 @@ const paths = {
     "m20 3-9 9M9 10l5 5m-9-1c-1 3-2 4-3 5 4 2 9 3 13 1l-1-5-5-5-4 4ZM7 20l2-3M17 8h5M19.5 5.5v5",
   users:
     "M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20c0-7 14-7 14 0M16 5a3 3 0 0 1 0 6M18 15q4 1 4 5",
+  plus: "M12 5v14M5 12h14",
+  minus: "M5 12h14",
+  reset: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
   refresh: "M20 10a8 8 0 1 0-1 7M20 4v6h-6",
   down: "m6 9 6 6 6-6",
   next: "m9 5 7 7-7 7",
@@ -553,10 +556,25 @@ async function graph() {
     const edges = data.edges.filter(
       (e) => byId.has(e.source) && byId.has(e.target),
     );
-    network = { nodes, edges, byId };
+    network = {
+      nodes,
+      edges,
+      byId,
+      pins: new Map(),
+      view: { zoom: 1, x: 0, y: 0 },
+    };
     chosen = nodes[0].id;
-    $("#network").innerHTML =
-      '<div id="map"></div><aside id="neighbors"></aside>';
+    $("#network").innerHTML = `<div class="graph-body">
+    <div class="graph-tools">
+    <small>拖动节点调整位置，拖动画布平移</small>
+    <div class="row">
+    <button id="zoomOut" aria-label="缩小" title="缩小">${ico("minus")}</button>
+    <span id="zoomLevel"></span>
+    <button id="zoomIn" aria-label="放大" title="放大">${ico("plus")}</button>
+    <button id="resetGraph" title="重置视图和节点位置">${ico(
+      "reset",
+    )}复位</button>
+    </div></div><div id="map"></div></div><aside id="neighbors"></aside>`;
     drawGraph();
   } catch (e) {
     if (rev === version) $("#network").innerHTML = tooltip(info(e));
@@ -634,70 +652,253 @@ function drawGraph() {
       for (const p of points)
         p[axis] = gap + ((p[axis] - low) * (extent - gap * 2)) / (high - low);
   }
-  const neighbors = edges
-    .filter((e) => e.source === chosen || e.target === chosen)
-    .sort((a, b) => b.weight - a.weight);
-  const selected = byId.get(chosen);
-  $(
-    "#map",
-  ).innerHTML = `<svg viewBox="0 0 ${w} ${h}" aria-label="实体共现图">${edges
-    .map((e) => {
-      const a = map.get(e.source),
-        b = map.get(e.target);
-      return `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${
-        neighbors.includes(e) ? "var(--aqua)" : "var(--muted)"
-      }" opacity="${neighbors.includes(e) ? ".65" : ".18"}" stroke-width="${
-        1 + 5 * Math.sqrt(e.weight / maxWeight)
-      }"/>`;
-    })
-    .join("")}${points
-    .map((n, i) => {
-      const on = n.id === chosen,
-        chars = [...n.label],
-        length = w < 435 ? 4 : 6;
-      return `<g class="point" role="button" tabindex="0" aria-label="${esc(
-        n.label,
-      )}" data-do="choose" data-id="${esc(n.id)}" transform="translate(${n.x},${
-        n.y
-      })">
-   <title>${esc(n.label)}</title>${
-     on
-       ? `<circle r="${
+  const svgHost = $("#map");
+  svgHost.innerHTML = `<svg viewBox="0 0 ${w} ${h}" aria-label="实体共现图">${edges
+    .map(
+      (e) =>
+        `<line stroke-width="${1 + 5 * Math.sqrt(e.weight / maxWeight)}"/>`,
+    )
+    .join("")}
+    ${points
+      .map((n, i) => {
+        const chars = [...n.label],
+          length = w < 435 ? 4 : 6;
+        return `<g class="point" role="button" tabindex="0" aria-label="${esc(
+          n.label,
+        )}" data-do="choose" data-id="${esc(n.id)}" style="--node:var(--${
+          ["aqua", "gold", "coral", "violet"][i % 4]
+        })">
+         <title>${esc(n.label)}</title>
+         <circle class="halo" r="${
            n.r + 6
-         }" fill="none" stroke="var(--brand)" stroke-width="2"/>`
-       : ""
-   }
-   <circle r="${n.r}" fill="var(--${
-     on ? "navy" : ["aqua", "gold", "coral", "violet"][i % 4]
-   })" stroke="var(--surface)" stroke-width="3"/>
-   <text text-anchor="middle" y="5" fill="${
-     on ? "white" : "#183652"
-   }" font-weight="700">${esc(chars[0])}</text>
-   <text class="nodelabel" y="${n.r + 20}" text-anchor="middle">${esc(
-     chars.slice(0, length).join("") + (chars.length > length ? "…" : ""),
-   )}</text></g>`;
-    })
-    .join("")}</svg>`;
-  $("#neighbors").innerHTML = `<div class="tag">已选实体</div><h2>${esc(
-    selected.label,
-  )}</h2><small>提及 ${count(selected.mentionCount)} 次</small>
- ${action(
-   ico("book") + "查看相关记忆",
-   "entity",
-   "primary",
- )}<hr><h3>共同出现</h3>
- ${neighbors
-   .map((e) => {
-     const n = byId.get(e.source === chosen ? e.target : e.source);
-     return action(
-       `<span>${esc(n.label)}</span><b>${count(e.weight)} 次</b>`,
-       "choose",
-       "neighbor",
-       `data-id="${esc(n.id)}"`,
-     );
-   })
-   .join("")}`;
+         }" fill="none" stroke="var(--brand)" stroke-width="2"/>
+         <circle r="${
+           n.r
+         }" fill="var(--node)" stroke="var(--surface)" stroke-width="3"/>
+         <text text-anchor="middle" y="5" font-weight="700">${esc(
+           chars[0],
+         )}</text>
+         <text class="nodelabel" y="${n.r + 20}" text-anchor="middle">${esc(
+           chars.slice(0, length).join("") + (chars.length > length ? "…" : ""),
+         )}</text>
+       </g>`;
+      })
+      .join("")}</svg>`;
+  const svg = svgHost.firstElementChild;
+  const lines = svg.querySelectorAll("line");
+  const links = edges.map((e, i) => {
+    const a = map.get(e.source),
+      b = map.get(e.target);
+    return { a, b, line: lines[i], length: Math.hypot(a.x - b.x, a.y - b.y) };
+  });
+  svg.querySelectorAll(".point").forEach((el, i) => {
+    const n = points[i];
+    Object.assign(n, { el, homeX: n.x, homeY: n.y });
+  });
+  network.select = (id) => {
+    chosen = id;
+    for (const n of points)
+      n.el.setAttribute("aria-pressed", String(n.id === id));
+    for (const { a, b, line } of links)
+      line.classList.toggle("related", a.id === id || b.id === id);
+    const neighbors = edges
+      .filter((e) => e.source === id || e.target === id)
+      .sort((a, b) => b.weight - a.weight);
+    const selected = byId.get(id);
+    const side = $("#neighbors");
+    side.scrollTop = 0;
+    side.innerHTML = `<div class="tag">已选实体</div><h2>${esc(
+      selected.label,
+    )}</h2>
+      <small>提及 ${count(selected.mentionCount)} 次</small>
+      ${action(
+        ico("book") + "查看相关记忆",
+        "entity",
+        "primary",
+      )}<hr><h3>共同出现</h3>
+      ${neighbors
+        .map((e) => {
+          const n = byId.get(e.source === id ? e.target : e.source);
+          return action(
+            `<span>${esc(n.label)}</span><b>${count(e.weight)} 次</b>`,
+            "choose",
+            "neighbor",
+            `data-id="${esc(n.id)}"`,
+          );
+        })
+        .join("")}`;
+  };
+  network.select(chosen);
+  bindGraph(svg, points, map, links, w, h);
 }
+
+function bindGraph(svg, points, map, links, w, h) {
+  const { pins, view } = network;
+  const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
+  const pad = w < 435 ? 38 : 52;
+  function place(n, x, y) {
+    n.x = clamp(x, pad, w - pad);
+    n.y = clamp(y, n.r + 10, h - n.r - 27);
+  }
+  function paint() {
+    for (const n of points)
+      n.el.setAttribute("transform", `translate(${n.x},${n.y})`);
+    for (const { a, b, line } of links) {
+      line.setAttribute("x1", a.x);
+      line.setAttribute("y1", a.y);
+      line.setAttribute("x2", b.x);
+      line.setAttribute("y2", b.y);
+    }
+  }
+  // Use the original layout as the rest position. Only unpinned neighbors
+  // respond to the springs, so a second drag never undoes the first one.
+  const reducedMotion = window.matchMedia(
+    "(prefers-reduced-motion: reduce)",
+  ).matches;
+  let frame,
+    steps = 0;
+  function relax() {
+    frame = 0;
+    if (!svg.isConnected) return;
+    for (const p of points) {
+      p.dx = (p.homeX - p.x) * 0.085;
+      p.dy = (p.homeY - p.y) * 0.085;
+    }
+    for (const { a, b, length } of links) {
+      const x = b.x - a.x,
+        y = b.y - a.y;
+      const force = 0.028 * (1 - length / Math.max(1, Math.hypot(x, y)));
+      a.dx += x * force;
+      a.dy += y * force;
+      b.dx -= x * force;
+      b.dy -= y * force;
+    }
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      for (let j = 0; j < i; j++) {
+        const b = points[j];
+        const x = a.x - b.x || 0.01,
+          y = a.y - b.y;
+        const d = Math.hypot(x, y);
+        const gap = a.r + b.r + (w < 435 ? 27 : 36);
+        if (d >= gap) continue;
+        const force = (0.36 * (gap - d)) / d;
+        a.dx += x * force;
+        a.dy += y * force;
+        b.dx -= x * force;
+        b.dy -= y * force;
+      }
+    }
+    for (const p of points)
+      if (!pins.has(p.id)) place(p, p.x + p.dx, p.y + p.dy);
+    paint();
+    if (--steps > 0) frame = requestAnimationFrame(relax);
+  }
+  function pin(p, x, y) {
+    place(p, x, y);
+    pins.set(p.id, [p.x / w, p.y / h]);
+    steps = reducedMotion ? 1 : 42;
+    if (!frame) frame = requestAnimationFrame(relax);
+  }
+  for (const p of points) {
+    const pos = pins.get(p.id);
+    if (pos) pin(p, pos[0] * w, pos[1] * h);
+  }
+  paint();
+
+  function camera() {
+    const z = view.zoom;
+    const limit = 0.5 - 0.35 / z;
+    view.x = clamp(view.x, -limit, limit);
+    view.y = clamp(view.y, -limit, limit);
+    svg.setAttribute(
+      "viewBox",
+      `${w * (0.5 + view.x - 0.5 / z)} ${h * (0.5 + view.y - 0.5 / z)} ${
+        w / z
+      } ${h / z}`,
+    );
+    svg.classList.toggle("zoomed", z > 1);
+    $("#zoomOut").disabled = z <= 0.75;
+    $("#zoomIn").disabled = z >= 2.5;
+    $("#zoomLevel").textContent = Math.round(z * 100) + "%";
+  }
+  $("#zoomIn").onclick = () => {
+    view.zoom = Math.min(2.5, view.zoom + 0.25);
+    camera();
+  };
+  $("#zoomOut").onclick = () => {
+    view.zoom = Math.max(0.75, view.zoom - 0.25);
+    camera();
+  };
+  $("#resetGraph").onclick = () => {
+    pins.clear();
+    Object.assign(view, { zoom: 1, x: 0, y: 0 });
+    drawGraph();
+  };
+  camera();
+
+  // Freeze the inverse transform at pointer-down. Panning changes the viewBox
+  // during the gesture, and the iframe may scale the whole SVG.
+  let drag,
+    moved = false;
+  svg.onpointerdown = (e) => {
+    if (!e.isPrimary || e.button !== 0 || drag) return;
+    const target = e.target.closest(".point") || svg;
+    const point = map.get(target.dataset.id);
+    moved = false;
+    drag = {
+      id: e.pointerId,
+      point,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      x: point?.x ?? view.x,
+      y: point?.y ?? view.y,
+      inverse: svg.getScreenCTM().inverse(),
+    };
+    target.setPointerCapture(e.pointerId);
+  };
+  svg.onpointermove = (e) => {
+    if (drag?.id !== e.pointerId) return;
+    const { point, x, y, inverse } = drag;
+    const dx = e.clientX - drag.clientX,
+      dy = e.clientY - drag.clientY;
+    if (!moved && Math.hypot(dx, dy) < 4) return;
+    moved = true;
+    svg.classList.add("dragging");
+    const delta = new DOMPoint(dx, dy, 0, 0).matrixTransform(inverse);
+    if (point) pin(point, x + delta.x, y + delta.y);
+    else {
+      view.x = x - delta.x / w;
+      view.y = y - delta.y / h;
+      camera();
+    }
+  };
+  svg.onpointerup =
+    svg.onpointercancel =
+    svg.onlostpointercapture =
+      (e) => {
+        if (drag?.id !== e.pointerId) return;
+        drag = null;
+        svg.classList.remove("dragging");
+      };
+  svg.onclick = (e) => {
+    if (moved && e.detail > 0) e.stopPropagation();
+  };
+  svg.onkeydown = (e) => {
+    const dir = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    }[e.key];
+    const n = map.get(e.target.dataset.id);
+    if (!dir || !n) return;
+    e.preventDefault();
+    const distance = (e.shiftKey ? 32 : 10) / view.zoom;
+    pin(n, n.x + dir[0] * distance, n.y + dir[1] * distance);
+  };
+}
+
 function recallOutput(r) {
   if (!r?.sources?.facts) return empty("还没有召回快照");
   const f = r.sources.facts || {},
@@ -992,8 +1193,8 @@ function navigate(tab) {
   nav.hidden = false;
   $(".mascot img").src = `./seio/${
     {
-      home: "reading",
-      graph: "reading",
+      home: "inspect",
+      graph: "inspect",
       book: "notes",
       search: "notes",
       broom: "ok",
@@ -1162,8 +1363,7 @@ document.addEventListener("click", async (e) => {
         summaryPanel();
         break;
       case "choose":
-        chosen = id;
-        drawGraph();
+        network.select(id);
         break;
       case "entity":
         resetBrowser();
